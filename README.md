@@ -55,15 +55,37 @@ looks busy while nothing was started.
 
 ## Persistence
 
-The board does not open its own database. It takes a `BoardStore` (load all,
-save one) and the host wires it to dsh's storage seam — one domain,
-`conchbase-boss` version 1, one record per project. A sandboxed or test
-deployment can pass an in-memory store and get the same semantics.
+The plugin declares one `storage-domain` domain (`conchbase_boss`, version 1,
+one record per project) and opens it through `ctx.storageDomain`. Your
+deployment routes that domain to any backend it already has — `storage-json`
+for a readable file tree, `storage-sqlite` for a database:
+
+```yaml
+- name: '@deepseek-ai/dsh-storage'
+- name: '@deepseek-ai/dsh-storage-json'
+  config:
+    root: /absolute/path/boss-data
+- name: '@deepseek-ai/dsh-storage-domain'
+  config:
+    backend: json
+```
+
+`verify-persistence.ts` proves the round trip: open a project, dispose the whole
+app, remount against the same directory, and the project is still there.
+
+`storageDomain` is a required injection. Cordis treats a declared dependency as
+required and waits for it, so declaring it is what makes the facility available
+at apply time. A deployment that does not mount the storage stack should not
+mount this plugin; a test or embedded host can pass an explicit `store` instead.
+
+## Persistence seam
+
+The board never opens its own database. It takes a `BoardStore` (load all, save
+one); `src/domain-store.ts` adapts that to dsh's storage seam, and a test can
+substitute an in-memory store with the same shape.
 
 `save` resolves only after the backend acknowledges durability, so a returned
-tool call means the transition is on disk. Without a store the board is
-in-memory and a restart loses projects; the plugin states that in `README`
-rather than pretending otherwise.
+tool call means the transition is on disk.
 
 ## Design
 

@@ -19,6 +19,7 @@ import {
   type ProjectBoard,
 } from './board.ts'
 import type { BoardStore } from './store.ts'
+import { openBoardStore, type StorageDomainLike } from './domain-store.ts'
 
 export const name = 'conchbase-boss'
 
@@ -28,7 +29,19 @@ export const name = 'conchbase-boss'
  * deployment that mounts only the tools service gets project tracking and a
  * clear refusal instead of a plugin that fails to load.
  */
-export const inject = ['tools'] as const
+/** `storageDomain` is declared so the key may be read; its absence still degrades to memory. */
+/**
+ * Both are required to read them from `ctx`. A deployment that wants an
+ * in-memory board passes an explicit `store` and simply does not mount
+ * `storage-domain`; the plugin then never touches that key.
+ */
+/**
+ * Required. Cordis treats a declared dependency as required and waits for it, so
+ * declaring `storageDomain` here is what makes the facility available at apply
+ * time; a deployment without storage mounts the plugin under a preset that does
+ * not include this plugin, rather than relying on a silently skipped load.
+ */
+export const inject = ['tools', 'storageDomain'] as const
 
 interface SubagentActivation {
   readonly childId: string
@@ -55,6 +68,22 @@ async function loadBoard(store: BoardStore): Promise<ProjectBoard> {
   return Object.freeze({ projects: Object.freeze([...projects]), sequence: projects.length })
 }
 
+/**
+ * Reads the optional storage facility without requiring it.
+ *
+ * `ctx.storageDomain` is gated on an injection the plugin does not declare as
+ * required, so a direct read returns `undefined` even when the service is
+ * mounted. The registry lookup is the documented way to ask "is this service
+ * present?" without making it mandatory.
+ */
+function readOptionalFacility(ctx: Context): StorageDomainLike | undefined {
+  try {
+    return (ctx as unknown as { storageDomain?: StorageDomainLike }).storageDomain
+  } catch {
+    return undefined
+  }
+}
+
 function subagentsOf(ctx: Context): SubagentService | undefined {
   return (ctx as unknown as { subagents?: SubagentService }).subagents
 }
@@ -79,7 +108,23 @@ function projectError(code: string, message: string): never {
 
 export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const label = config.boardLabel ?? 'project'
-  const store = (config as { store?: BoardStore }).store
+  /*
+   * Storage resolution, in order: an explicit store (tests, embedded hosts), the
+   * host's storage-domain facility, then memory. The third case is honest about
+   * losing projects on restart rather than failing to mount.
+   */
+  const explicitStore = (config as { store?: BoardStore }).store
+  /*
+   * Optional facility. Cordis only allows reading a context key that the plugin
+   * declares, and a key may be declared without being required; a deployment
+   * that mounts no storage gets the in-memory board instead of a plugin that
+   * refuses to start.
+   */
+  const facility = explicitStore ? undefined : readOptionalFacility(ctx)
+  const opened = explicitStore ? null : facility ? await openBoardStore(facility) : null
+  const store: BoardStore | undefined = explicitStore ?? opened?.store
+  // `effect` takes a factory that returns the disposer, not the disposer itself.
+  if (opened) ctx.effect(() => () => opened.close())
   // Reassigned on each transition; the board is an immutable value, not a mutable map.
   let board: ProjectBoard = store
     ? await loadBoard(store)
