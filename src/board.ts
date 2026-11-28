@@ -20,6 +20,8 @@ export interface Worker {
   readonly task: string
   readonly state: WorkerState
   readonly summary: string | null
+  /** dsh child session id once the delegation actually started. */
+  readonly childId: string | null
 }
 
 export interface Project {
@@ -40,6 +42,7 @@ export type ProjectAction =
   | { readonly type: 'open'; readonly title: string; readonly scope: string | null }
   | { readonly type: 'delegate'; readonly projectId: string; readonly worker: string; readonly task: string }
   | { readonly type: 'report'; readonly projectId: string; readonly workerId: string; readonly state: string; readonly summary: string }
+  | { readonly type: 'bind'; readonly projectId: string; readonly workerId: string; readonly childId: string }
   | { readonly type: 'close'; readonly projectId: string; readonly outcome: string | null }
 
 export function createProjectBoard(): ProjectBoard {
@@ -81,10 +84,22 @@ export function applyProjectAction(board: ProjectBoard, action: ProjectAction): 
         task: action.task,
         state: 'running' as const,
         summary: null,
+        childId: null,
       })
       return replace(board, project.id, Object.freeze({
         ...project,
         workers: Object.freeze([...project.workers, worker]),
+      }), sequence)
+    }
+    case 'bind': {
+      const project = find(action.projectId)
+      const worker = project.workers.find((entry) => entry.id === action.workerId)
+      if (!worker) fail(`worker ${action.workerId} is not part of ${project.id}`)
+      return replace(board, project.id, Object.freeze({
+        ...project,
+        workers: Object.freeze(project.workers.map((entry) => entry.id === action.workerId
+          ? Object.freeze({ ...entry, childId: action.childId })
+          : entry)),
       }), sequence)
     }
     case 'report': {

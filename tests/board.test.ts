@@ -54,3 +54,13 @@ test('a worker cannot report twice', () => {
   board = applyProjectAction(board, { type: 'report', projectId, workerId, state: 'succeeded', summary: 'a' })
   assert.throws(() => applyProjectAction(board, { type: 'report', projectId, workerId, state: 'succeeded', summary: 'b' }), /already reported/)
 })
+
+test('binding a child id does not change the project state', () => {
+  let board = applyProjectAction(createProjectBoard(), open('bind'))
+  const projectId = board.projects[0]!.id
+  board = applyProjectAction(board, { type: 'delegate', projectId, worker: 'w', task: 't' })
+  const workerId = board.projects[0]!.workers[0]!.id
+  board = applyProjectAction(board, { type: 'bind', projectId, workerId, childId: 'session-abc' })
+  assert.equal(board.projects[0]!.workers[0]!.childId, 'session-abc')
+  assert.equal(board.projects[0]!.state, 'open', 'binding is bookkeeping, not progress')
+})

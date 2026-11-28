@@ -22,7 +22,35 @@ import {
 export const name = 'conchbase-boss'
 
 /** dsh services this plugin consumes; nothing is optional here. */
+/**
+ * `subagents` is optional: the board still works without delegation, so a
+ * deployment that mounts only the tools service gets project tracking and a
+ * clear refusal instead of a plugin that fails to load.
+ */
 export const inject = ['tools'] as const
+
+interface SubagentActivation {
+  readonly childId: string
+  readonly result: Promise<{ readonly output: readonly unknown[] }>
+  dispose(): Promise<void>
+}
+
+interface SubagentService {
+  startActivation(spec: {
+    readonly provider: string
+    readonly label: string
+    readonly request: {
+      readonly prompt: readonly unknown[]
+      readonly parent: unknown
+    }
+    readonly signal: AbortSignal
+    readonly delivery: 'parent' | 'caller'
+  }): Promise<SubagentActivation>
+}
+
+function subagentsOf(ctx: Context): SubagentService | undefined {
+  return (ctx as unknown as { subagents?: SubagentService }).subagents
+}
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -44,7 +72,8 @@ function projectError(code: string, message: string): never {
 
 export function apply(ctx: Context, config: Config = {}): void {
   const label = config.boardLabel ?? 'project'
-  const board: ProjectBoard = createProjectBoard()
+  // Reassigned on each transition; the board is an immutable value, not a mutable map.
+  let board: ProjectBoard = createProjectBoard()
 
   ctx.tools.register(defineTool({
     name: 'project_open',
@@ -99,25 +128,81 @@ export function apply(ctx: Context, config: Config = {}): void {
           projectId: { type: 'string' },
           workerId: { type: 'string' },
           state: { type: 'string' },
+          childId: { type: 'string' },
         },
         additionalProperties: false,
       },
       render: (_args, value) => [{
         type: 'text',
-        text: `delegated ${value.projectId} → ${value.workerId} (${value.state})`,
+        text: `delegated ${value.projectId} → ${value.workerId} (${value.state}, child ${value.childId})`,
       }],
     },
-    async execute(args) {
+    async execute(args, exec) {
       const task = args.task.trim()
       if (task.length === 0) projectError('invalid', 'task must not be empty')
-      const next = applyProjectAction(board, {
+      const delegated = applyProjectAction(board, {
         type: 'delegate',
         projectId: args.projectId,
         worker: args.worker,
         task,
       })
-      const worker = next.projects.find((project) => project.id === args.projectId)!.workers.at(-1)!
-      return { projectId: args.projectId, workerId: worker.id, state: worker.state }
+      const worker = delegated.projects.find((project) => project.id === args.projectId)!.workers.at(-1)!
+      const project = delegated.projects.find((entry) => entry.id === args.projectId)!
+
+      const subagents = subagentsOf(ctx)
+      if (!subagents) {
+        // Record the intent, then fail the call: a silent no-op would look like
+        // work in progress on the board while nothing was ever started.
+        board = delegated
+        projectError('unavailable', 'delegation needs the dsh subagents service (mount dsh-subagent and a provider)')
+      }
+
+      let activation
+      try {
+        activation = await subagents.startActivation({
+          provider: 'spawn',
+          label: `${project.title}: ${worker.role}`,
+          request: { prompt: [{ type: 'text', text: `${project.title}
+
+${task}` }], parent: exec.agent },
+          signal: exec.signal,
+          // The Boss already reports progress to the user; a per-child parent
+          // notice would duplicate it, so the caller collects the result instead.
+          delivery: 'caller',
+        })
+      } catch (cause) {
+        board = delegated
+        projectError('conflict', `delegation failed: ${cause instanceof Error ? cause.message : 'unknown'}`)
+      }
+
+      board = applyProjectAction(delegated, {
+        type: 'bind', projectId: args.projectId, workerId: worker.id, childId: activation.childId,
+      })
+
+      // Settle the board from the child's real result, so a finish does not
+      // depend on the model remembering to report.
+      void activation.result.then((result) => {
+        const text = Array.isArray(result.output)
+          ? result.output.map((block) => (block as { text?: string }).text ?? '').join(' ').trim()
+          : ''
+        board = applyProjectAction(board, {
+          type: 'report',
+          projectId: args.projectId,
+          workerId: worker.id,
+          state: 'succeeded',
+          summary: text.slice(0, 500),
+        })
+      }).catch((cause: unknown) => {
+        board = applyProjectAction(board, {
+          type: 'report',
+          projectId: args.projectId,
+          workerId: worker.id,
+          state: 'failed',
+          summary: cause instanceof Error ? cause.message.slice(0, 500) : 'delegation failed',
+        })
+      })
+
+      return { projectId: args.projectId, workerId: worker.id, state: worker.state, childId: activation.childId }
     },
   }))
 

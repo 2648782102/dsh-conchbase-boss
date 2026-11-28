@@ -14,7 +14,7 @@ can answer "so what happened?" without replaying a chat transcript.
 | Tool | Effect | Purpose |
 |---|---|---|
 | `project_open` | state | Open a project; refuses a duplicate open goal |
-| `project_delegate` | state | Hand one concrete task to a named worker |
+| `project_delegate` | state + spawn | Start a real dsh subagent for one concrete task |
 | `project_report` | state | Record a worker's outcome; settles the project when the last worker reports |
 | `project_status` | read | Read the board: projects, worker counts, states |
 | `project_close` | state | Close a project with a one-line outcome |
@@ -38,6 +38,21 @@ Mount it in a preset next to the tools service and a tool executor:
     boardLabel: project
 ```
 
+## Delegation
+
+`project_delegate` calls `ctx.subagents.startActivation` with the `spawn`
+provider, so the child is a real dsh Agent — it inherits dsh's sandbox,
+approval, and tool policy. The board records the child's session id.
+
+The worker's state settles from the child's own result, not from the model
+remembering to report: a finished child reports `succeeded`, a thrown
+activation reports `failed`. That is why a Boss turn never has to wait for work
+to finish, and why "did it actually run?" is answerable later.
+
+If the `subagents` service is not mounted, `project_delegate` records the intent
+and then fails the call with `unavailable`. It does not leave a worker that
+looks busy while nothing was started.
+
 ## Design
 
 The project board (`src/board.ts`) is a pure state machine: no clock, no IO, no
@@ -56,8 +71,8 @@ Deliberate constraints:
 
 ## Status
 
-Early. The board is in memory; persistence and real subagent dispatch are the
-next steps. See [verify.ts](verify.ts) for the end-to-end proof that dsh mounts
+Early. Delegation is real; the board is still in memory, so a restart loses
+projects. Persistence is the next step. See [verify.ts](verify.ts) for the end-to-end proof that dsh mounts
 the plugin and exposes exactly these five tools.
 
 ## License
