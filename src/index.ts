@@ -1,0 +1,248 @@
+/**
+ * Conchbase Boss, as a dsh plugin.
+ *
+ * One conversation, and behind it a Boss that can open a project and delegate.
+ * dsh already owns sessions, subagents, sandboxing, credentials, and approval;
+ * this plugin adds only what those do not express: a durable *project* with
+ * workers, reports, and a decision record that outlives a single session.
+ *
+ * Everything the model can do is a registered tool, so policy, approval, and
+ * sandboxing stay dsh's job. This plugin never executes work itself: it records
+ * intent and asks `ctx.agents`/`ctx.subagents` to run.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { createUserMessage, HarnessError } from '@deepseek-ai/dsh-llm'
+import {
+  applyProjectAction,
+  createProjectBoard,
+  type ProjectBoard,
+} from './board.ts'
+
+export const name = 'conchbase-boss'
+
+/** dsh services this plugin consumes; nothing is optional here. */
+export const inject = ['tools'] as const
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'conchbase-boss': { kind: 'conchbase-boss' }
+  }
+}
+
+export interface Config {
+  /** Display name of the Boss project board in tool output. Default `project`. */
+  boardLabel?: string
+}
+
+/** Projects are in-memory until a host persists them; bounded so a leak is visible. */
+const MAX_PROJECTS = 32
+
+function projectError(code: string, message: string): never {
+  throw new HarnessError(message, code)
+}
+
+export function apply(ctx: Context, config: Config = {}): void {
+  const label = config.boardLabel ?? 'project'
+  const board: ProjectBoard = createProjectBoard()
+
+  ctx.tools.register(defineTool({
+    name: 'project_open',
+    description: [
+      'Open a project: a durable unit of work the Boss tracks across turns.',
+      'Use it when the user states a goal that needs multiple steps or separate workers.',
+      'Reuse an open project instead of opening a second one for the same goal.',
+    ].join(' '),
+    parameters: {
+      title: { type: 'string', required: true, description: 'Short, human-readable goal.' },
+      scope: { type: 'string', description: 'Where the work happens, e.g. a repository or folder.' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          title: { type: 'string' },
+          state: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: `opened ${label} ${value.id}: ${value.title} (${value.state})`,
+      }],
+    },
+    async execute(args) {
+      const title = args.title.trim()
+      if (title.length === 0) projectError('invalid', 'title must not be empty')
+      if (board.projects.length >= MAX_PROJECTS) projectError('conflict', `at most ${MAX_PROJECTS} projects may be open`)
+      const next = applyProjectAction(board, { type: 'open', title, scope: args.scope ?? null })
+      return { id: next.projects.at(-1)!.id, title, state: next.projects.at(-1)!.state }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'project_delegate',
+    description: [
+      'Hand one concrete task to a worker inside an open project.',
+      'The Boss keeps talking while the worker runs; the report comes back as durable project state.',
+    ].join(' '),
+    parameters: {
+      projectId: { type: 'string', required: true },
+      worker: { type: 'string', required: true, description: 'Role name, e.g. 检索员 or reviewer.' },
+      task: { type: 'string', required: true, description: 'One concrete deliverable.' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          workerId: { type: 'string' },
+          state: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: `delegated ${value.projectId} → ${value.workerId} (${value.state})`,
+      }],
+    },
+    async execute(args) {
+      const task = args.task.trim()
+      if (task.length === 0) projectError('invalid', 'task must not be empty')
+      const next = applyProjectAction(board, {
+        type: 'delegate',
+        projectId: args.projectId,
+        worker: args.worker,
+        task,
+      })
+      const worker = next.projects.find((project) => project.id === args.projectId)!.workers.at(-1)!
+      return { projectId: args.projectId, workerId: worker.id, state: worker.state }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'project_status',
+    description: 'Read the current project board: projects, workers, and their states.',
+    parameters: {},
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          projects: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                title: { type: 'string' },
+                state: { type: 'string' },
+                workers: { type: 'integer' },
+              },
+              additionalProperties: false,
+            },
+          },
+        },
+        additionalProperties: false,
+      },
+      render: (_args, value) => {
+        const projects = value.projects ?? []
+        return [{
+          type: 'text',
+          text: projects.length === 0
+            ? `no open ${label}`
+            : projects.map((project) =>
+              `${project.id} ${project.title} — ${project.state}, ${project.workers} worker(s)`).join('\n'),
+        }]
+      },
+    },
+    async execute() {
+      return {
+        projects: board.projects.map((project) => ({
+          id: project.id,
+          title: project.title,
+          state: project.state,
+          workers: project.workers.length,
+        })),
+      }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'project_report',
+    description: 'Record what a worker produced, so the Boss can summarize and decide the next step.',
+    parameters: {
+      projectId: { type: 'string', required: true },
+      workerId: { type: 'string', required: true },
+      state: { type: 'string', required: true, description: 'succeeded, failed, or blocked.' },
+      summary: { type: 'string', required: true, description: 'Bounded result summary.' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          workersDone: { type: 'integer' },
+          state: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: `${value.projectId}: ${value.workersDone} worker(s) settled (${value.state})`,
+      }],
+    },
+    async execute(args, exec) {
+      const next = applyProjectAction(board, {
+        type: 'report',
+        projectId: args.projectId,
+        workerId: args.workerId,
+        state: args.state,
+        summary: args.summary.slice(0, 500),
+      })
+      const project = next.projects.find((entry) => entry.id === args.projectId)!
+      // Nudge the Boss only when the whole project settles: a per-worker wake-up
+      // would interrupt the user mid-sentence for information they did not ask for.
+      if (project.state === 'done') {
+        try {
+          exec.agent?.inject(createUserMessage({
+            content: [{ type: 'text', text: `Conchbase: ${project.title} settled; all workers reported.` }],
+            source: { kind: 'conchbase-boss' },
+          }))
+        } catch {
+          // A disposed agent is not an error worth failing the report for.
+        }
+      }
+      return {
+        projectId: project.id,
+        workersDone: project.workers.filter((worker) => worker.state !== 'running').length,
+        state: project.state,
+      }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'project_close',
+    description: 'Close a project once its outcome is delivered.',
+    parameters: {
+      projectId: { type: 'string', required: true },
+      outcome: { type: 'string', description: 'One-line result the user should remember.' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { projectId: { type: 'string' }, state: { type: 'string' } },
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{ type: 'text', text: `closed ${value.projectId} (${value.state})` }],
+    },
+    async execute(args) {
+      const next = applyProjectAction(board, {
+        type: 'close',
+        projectId: args.projectId,
+        outcome: args.outcome ?? null,
+      })
+      return { projectId: args.projectId, state: next.projects.find((entry) => entry.id === args.projectId)!.state }
+    },
+  }))
+}
