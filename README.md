@@ -53,6 +53,18 @@ If the `subagents` service is not mounted, `project_delegate` records the intent
 and then fails the call with `unavailable`. It does not leave a worker that
 looks busy while nothing was started.
 
+## Persistence
+
+The board does not open its own database. It takes a `BoardStore` (load all,
+save one) and the host wires it to dsh's storage seam — one domain,
+`conchbase-boss` version 1, one record per project. A sandboxed or test
+deployment can pass an in-memory store and get the same semantics.
+
+`save` resolves only after the backend acknowledges durability, so a returned
+tool call means the transition is on disk. Without a store the board is
+in-memory and a restart loses projects; the plugin states that in `README`
+rather than pretending otherwise.
+
 ## Design
 
 The project board (`src/board.ts`) is a pure state machine: no clock, no IO, no
@@ -71,8 +83,9 @@ Deliberate constraints:
 
 ## Status
 
-Early. Delegation is real; the board is still in memory, so a restart loses
-projects. Persistence is the next step. See [verify.ts](verify.ts) for the end-to-end proof that dsh mounts
+Early but working: delegation is real and the board persists through the
+host-provided store. The `dsh-storage-domain` adapter is the next step; the
+store seam it targets is already in place. See [verify.ts](verify.ts) for the end-to-end proof that dsh mounts
 the plugin and exposes exactly these five tools.
 
 ## License

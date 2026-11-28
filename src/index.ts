@@ -18,6 +18,7 @@ import {
   createProjectBoard,
   type ProjectBoard,
 } from './board.ts'
+import type { BoardStore } from './store.ts'
 
 export const name = 'conchbase-boss'
 
@@ -48,6 +49,12 @@ interface SubagentService {
   }): Promise<SubagentActivation>
 }
 
+/** Reads every persisted project into one board. Failures are fatal: a half-loaded board would lie. */
+async function loadBoard(store: BoardStore): Promise<ProjectBoard> {
+  const projects = await store.load()
+  return Object.freeze({ projects: Object.freeze([...projects]), sequence: projects.length })
+}
+
 function subagentsOf(ctx: Context): SubagentService | undefined {
   return (ctx as unknown as { subagents?: SubagentService }).subagents
 }
@@ -70,10 +77,25 @@ function projectError(code: string, message: string): never {
   throw new HarnessError(message, code)
 }
 
-export function apply(ctx: Context, config: Config = {}): void {
+export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const label = config.boardLabel ?? 'project'
+  const store = (config as { store?: BoardStore }).store
   // Reassigned on each transition; the board is an immutable value, not a mutable map.
-  let board: ProjectBoard = createProjectBoard()
+  let board: ProjectBoard = store
+    ? await loadBoard(store)
+    : createProjectBoard()
+
+  /** Writes only the projects that changed, then swaps the in-memory board. */
+  const commit = async (next: ProjectBoard): Promise<void> => {
+    if (store) {
+      const known = new Set(board.projects.map((project) => project.id))
+      for (const project of next.projects) {
+        if (!known.has(project.id)) await store.save(project)
+        else if (board.projects.find((entry) => entry.id === project.id) !== project) await store.save(project)
+      }
+    }
+    board = next
+  }
 
   ctx.tools.register(defineTool({
     name: 'project_open',
@@ -106,6 +128,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (title.length === 0) projectError('invalid', 'title must not be empty')
       if (board.projects.length >= MAX_PROJECTS) projectError('conflict', `at most ${MAX_PROJECTS} projects may be open`)
       const next = applyProjectAction(board, { type: 'open', title, scope: args.scope ?? null })
+      await commit(next)
       return { id: next.projects.at(-1)!.id, title, state: next.projects.at(-1)!.state }
     },
   }))
@@ -153,7 +176,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!subagents) {
         // Record the intent, then fail the call: a silent no-op would look like
         // work in progress on the board while nothing was ever started.
-        board = delegated
+        await commit(delegated)
         projectError('unavailable', 'delegation needs the dsh subagents service (mount dsh-subagent and a provider)')
       }
 
@@ -171,35 +194,38 @@ ${task}` }], parent: exec.agent },
           delivery: 'caller',
         })
       } catch (cause) {
-        board = delegated
+        await commit(delegated)
         projectError('conflict', `delegation failed: ${cause instanceof Error ? cause.message : 'unknown'}`)
       }
 
-      board = applyProjectAction(delegated, {
+      await commit(applyProjectAction(delegated, {
         type: 'bind', projectId: args.projectId, workerId: worker.id, childId: activation.childId,
-      })
+      }))
 
       // Settle the board from the child's real result, so a finish does not
       // depend on the model remembering to report.
+      /*
+       * The settlement handler must read the *current* board, not the one
+       * captured when delegation started: other turns may have opened projects
+       * in between, and reporting against a stale board would drop them.
+       */
+      const settle = (state: 'succeeded' | 'failed', summary: string): void => {
+        const reported = applyProjectAction(board, {
+          type: 'report',
+          projectId: args.projectId,
+          workerId: worker.id,
+          state,
+          summary: summary.slice(0, 500),
+        })
+        void commit(reported)
+      }
       void activation.result.then((result) => {
         const text = Array.isArray(result.output)
           ? result.output.map((block) => (block as { text?: string }).text ?? '').join(' ').trim()
           : ''
-        board = applyProjectAction(board, {
-          type: 'report',
-          projectId: args.projectId,
-          workerId: worker.id,
-          state: 'succeeded',
-          summary: text.slice(0, 500),
-        })
+        settle('succeeded', text)
       }).catch((cause: unknown) => {
-        board = applyProjectAction(board, {
-          type: 'report',
-          projectId: args.projectId,
-          workerId: worker.id,
-          state: 'failed',
-          summary: cause instanceof Error ? cause.message.slice(0, 500) : 'delegation failed',
-        })
+        settle('failed', cause instanceof Error ? cause.message : 'delegation failed')
       })
 
       return { projectId: args.projectId, workerId: worker.id, state: worker.state, childId: activation.childId }
@@ -285,6 +311,7 @@ ${task}` }], parent: exec.agent },
         state: args.state,
         summary: args.summary.slice(0, 500),
       })
+      await commit(next)
       const project = next.projects.find((entry) => entry.id === args.projectId)!
       // Nudge the Boss only when the whole project settles: a per-worker wake-up
       // would interrupt the user mid-sentence for information they did not ask for.
@@ -327,6 +354,7 @@ ${task}` }], parent: exec.agent },
         projectId: args.projectId,
         outcome: args.outcome ?? null,
       })
+      await commit(next)
       return { projectId: args.projectId, state: next.projects.find((entry) => entry.id === args.projectId)!.state }
     },
   }))
