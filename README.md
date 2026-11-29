@@ -123,6 +123,10 @@ Deliberate constraints:
   of silently degrading the record.
 - **A project is not a session.** A session is one conversation; a project can
   outlive it, collect reports from several workers, and be closed with an outcome.
+- **`done` is not closed.** When every worker has reported, the project is
+  `done`: the result awaits the Boss's decision. Delegating more work to it
+  reopens it, so a multi-round goal stays one decision record. Only `closed` is
+  terminal.
 
 ## Status
 

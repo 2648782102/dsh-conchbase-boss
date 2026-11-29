@@ -84,7 +84,12 @@ export function applyProjectAction(board: ProjectBoard, action: ProjectAction): 
     }
     case 'delegate': {
       const project = find(action.projectId)
-      if (project.state !== 'open') fail(`project ${project.id} is ${project.state}; it cannot take work`)
+      /*
+       * A project that settled (`done`) reopens when new work is delegated: real
+       * goals take more than one round, and forcing a second project for round
+       * two would split one decision record into two. Only `closed` is terminal.
+       */
+      if (project.state === 'closed') fail(`project ${project.id} is closed; it cannot take work`)
       const worker: Worker = Object.freeze({
         id: `work_${sequence}`,
         role: action.worker,
@@ -95,6 +100,7 @@ export function applyProjectAction(board: ProjectBoard, action: ProjectAction): 
       })
       return replace(board, project.id, Object.freeze({
         ...project,
+        state: 'open' as const,
         workers: Object.freeze([...project.workers, worker]),
       }), sequence)
     }
