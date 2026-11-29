@@ -9,5 +9,5 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["src", "tests", "verify.ts"]
+  "include": ["src", "tests", "verify.ts", "verify-persistence.ts", "verify-delegation.ts"]
 }

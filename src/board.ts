@@ -40,7 +40,14 @@ export interface ProjectBoard {
 
 export type ProjectAction =
   | { readonly type: 'open'; readonly title: string; readonly scope: string | null }
-  | { readonly type: 'delegate'; readonly projectId: string; readonly worker: string; readonly task: string }
+  | {
+    readonly type: 'delegate'
+    readonly projectId: string
+    readonly worker: string
+    readonly task: string
+    /** Set when the dsh child already exists, so delegation and binding are one transition. */
+    readonly childId?: string | null
+  }
   | { readonly type: 'report'; readonly projectId: string; readonly workerId: string; readonly state: string; readonly summary: string }
   | { readonly type: 'bind'; readonly projectId: string; readonly workerId: string; readonly childId: string }
   | { readonly type: 'close'; readonly projectId: string; readonly outcome: string | null }
@@ -84,7 +91,7 @@ export function applyProjectAction(board: ProjectBoard, action: ProjectAction): 
         task: action.task,
         state: 'running' as const,
         summary: null,
-        childId: null,
+        childId: action.childId ?? null,
       })
       return replace(board, project.id, Object.freeze({
         ...project,

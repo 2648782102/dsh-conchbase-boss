@@ -53,7 +53,8 @@ export interface StorageDomainLike {
       get(key: string): unknown
       put(key: string, value: unknown): Promise<void>
       delete(key: string): Promise<boolean>
-      keys(): readonly string[]
+      /** A dsh table exposes a snapshot *iterator*, not an array. */
+      keys(): Iterable<string>
     }
     close(): Promise<void>
   }>
@@ -74,7 +75,10 @@ export async function openBoardStore(domain: StorageDomainLike): Promise<{
   return {
     store: {
       async load(): Promise<readonly Project[]> {
-        return table.keys()
+        // Materialize before deriving: `keys()` is a one-shot iterator, and
+        // consuming it twice (map/filter here, spread by the caller) yields an
+        // empty board on restart with no error at all.
+        return Array.from(table.keys())
           .map((key) => {
             const value = table.get(key)
             return value === undefined ? null : fromStored(key, value as StoredProject)

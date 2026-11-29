@@ -11,7 +11,7 @@
  * about than a diff. `save` resolves only after the backend acknowledges the
  * write, so a caller may treat resolution as durability.
  */
-import type { ProjectBoard, Project } from './board.js'
+import type { Project } from './board.js'
 
 /** The persistence seam, as this plugin uses it. Narrow on purpose. */
 export interface BoardStore {
@@ -19,15 +19,6 @@ export interface BoardStore {
   load(): Promise<readonly Project[]>
   /** Persist one project at its key. Resolves after durability. */
   save(project: Project): Promise<void>
-}
-
-/** Keys are per project so one project's rewrite cannot clobber another's. */
-export function boardToProjects(board: ProjectBoard): readonly Project[] {
-  return board.projects
-}
-
-export function projectsToBoard(projects: readonly Project[]): ProjectBoard {
-  return Object.freeze({ projects: Object.freeze([...projects]), sequence: projects.length })
 }
 
 /**

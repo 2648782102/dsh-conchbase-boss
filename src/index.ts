@@ -23,25 +23,17 @@ import { openBoardStore, type StorageDomainLike } from './domain-store.js'
 
 export const name = 'conchbase-boss'
 
-/** dsh services this plugin consumes; nothing is optional here. */
 /**
- * `subagents` is optional: the board still works without delegation, so a
- * deployment that mounts only the tools service gets project tracking and a
- * clear refusal instead of a plugin that fails to load.
+ * Only `tools` is required.
+ *
+ * `storageDomain` and `subagents` are read through `ctx.get()`, which does not
+ * create a dependency. Declaring them here instead would make them mandatory:
+ * Cordis parks a plugin whose declared dependency is missing, so a deployment
+ * without storage or subagents would silently lose the whole board — including
+ * the tools that need neither. The board degrades to memory without storage and
+ * refuses delegation, loudly, without subagents.
  */
-/** `storageDomain` is declared so the key may be read; its absence still degrades to memory. */
-/**
- * Both are required to read them from `ctx`. A deployment that wants an
- * in-memory board passes an explicit `store` and simply does not mount
- * `storage-domain`; the plugin then never touches that key.
- */
-/**
- * Required. Cordis treats a declared dependency as required and waits for it, so
- * declaring `storageDomain` here is what makes the facility available at apply
- * time; a deployment without storage mounts the plugin under a preset that does
- * not include this plugin, rather than relying on a silently skipped load.
- */
-export const inject = ['tools', 'storageDomain'] as const
+export const inject = ['tools'] as const
 
 interface SubagentActivation {
   readonly childId: string
@@ -62,30 +54,32 @@ interface SubagentService {
   }): Promise<SubagentActivation>
 }
 
-/** Reads every persisted project into one board. Failures are fatal: a half-loaded board would lie. */
+/**
+ * Reads every persisted project into one board.
+ *
+ * `sequence` must resume past the highest persisted id, not restart at
+ * `projects.length`: ids are `proj_<n>`, so restarting the counter would hand a
+ * new project an id that a closed one already used, and `proj_NaN` /
+ * duplicate-key failures follow. Parsing the numeric suffix is what keeps ids
+ * unique across restarts. A record with no parseable id starts at 0 and is
+ * simply not counted.
+ */
 async function loadBoard(store: BoardStore): Promise<ProjectBoard> {
   const projects = await store.load()
-  return Object.freeze({ projects: Object.freeze([...projects]), sequence: projects.length })
+  const highest = projects.reduce((max, project) => {
+    const match = /^proj_(\d+)$/.exec(project.id)
+    return match ? Math.max(max, Number(match[1])) : max
+  }, 0)
+  return Object.freeze({ projects: Object.freeze([...projects]), sequence: highest })
 }
 
-/**
- * Reads the optional storage facility without requiring it.
- *
- * `ctx.storageDomain` is gated on an injection the plugin does not declare as
- * required, so a direct read returns `undefined` even when the service is
- * mounted. The registry lookup is the documented way to ask "is this service
- * present?" without making it mandatory.
- */
+/** Reads the optional storage facility without declaring a dependency on it. */
 function readOptionalFacility(ctx: Context): StorageDomainLike | undefined {
-  try {
-    return (ctx as unknown as { storageDomain?: StorageDomainLike }).storageDomain
-  } catch {
-    return undefined
-  }
+  return ctx.get('storageDomain' as never) as StorageDomainLike | undefined
 }
 
 function subagentsOf(ctx: Context): SubagentService | undefined {
-  return (ctx as unknown as { subagents?: SubagentService }).subagents
+  return ctx.get('subagents' as never) as SubagentService | undefined
 }
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -130,16 +124,83 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     ? await loadBoard(store)
     : createProjectBoard()
 
-  /** Writes only the projects that changed, then swaps the in-memory board. */
-  const commit = async (next: ProjectBoard): Promise<void> => {
-    if (store) {
-      const known = new Set(board.projects.map((project) => project.id))
-      for (const project of next.projects) {
-        if (!known.has(project.id)) await store.save(project)
-        else if (board.projects.find((entry) => entry.id === project.id) !== project) await store.save(project)
-      }
-    }
+  /*
+   * The in-memory board is swapped synchronously, before any write awaits, and
+   * writes are serialized on one chain. Both parts matter: a delegation binding
+   * its child id and that same child reporting a moment later must not each read
+   * the pre-binding board and write the other's change away. Swapping first also
+   * means a read in the same turn sees the transition that was just accepted.
+   */
+  let writes: Promise<void> = Promise.resolve()
+  const commit = (next: ProjectBoard): Promise<void> => {
+    const previous = board
     board = next
+    if (!store) return Promise.resolve()
+    const changed = next.projects.filter((project) =>
+      previous.projects.find((entry) => entry.id === project.id) !== project)
+    const queued = writes.then(async () => {
+      for (const project of changed) await store.save(project)
+    })
+    writes = queued.catch(() => {
+      // One failed write must not poison every later transition; the caller of
+      // that transition still sees the rejection on its own promise.
+    })
+    return queued
+  }
+
+  /**
+   * Records a worker's real outcome and, when that finishes the project, wakes
+   * the Boss with the result.
+   *
+   * The wake is a `followup`, not an `inject`: only a follow-up starts a turn on
+   * an idle agent. An injected context would sit in the inbox until the user
+   * happened to speak, which is exactly the case this exists to cover — the Boss
+   * answered the user and ended its turn while the worker was still running.
+   */
+  const settleWorker = async (
+    projectId: string,
+    workerId: string,
+    state: 'succeeded' | 'failed',
+    summary: string,
+    boss: { followup(message: unknown): void } | undefined,
+  ): Promise<void> => {
+    // A worker that already reported (the Boss reported by hand, or a repeated
+    // activation callback) must not be reported twice.
+    const previousProject = board.projects.find((entry) => entry.id === projectId)
+    const current = previousProject?.workers.find((entry) => entry.id === workerId)
+    if (!current || current.state !== 'running') return
+
+    const next = applyProjectAction(board, {
+      type: 'report',
+      projectId,
+      workerId,
+      state,
+      summary: summary.slice(0, 500),
+    })
+    await commit(next)
+
+    const project = next.projects.find((entry) => entry.id === projectId)
+    // Only the report that actually settles the project wakes the Boss. Two
+    // workers finishing together must not queue two identical turns.
+    if (!project || project.state !== 'done' || previousProject?.state === 'done' || !boss) return
+    const reported = project.workers
+      .map((worker) => `${worker.role} (${worker.state}): ${worker.summary ?? 'no summary'}`)
+      .join('\n')
+    try {
+      boss.followup(createUserMessage({
+        content: [{
+          type: 'text',
+          text: [
+            `Conchbase: project ${project.id} ${project.title} settled; every worker has reported.`,
+            reported,
+            'Tell the user the outcome, then close the project if the work is delivered.',
+          ].join('\n'),
+        }],
+        source: { kind: 'conchbase-boss' },
+      }))
+    } catch {
+      // A disposed Boss cannot be woken; the durable board still has the result.
+    }
   }
 
   ctx.tools.register(defineTool({
@@ -208,20 +269,21 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     async execute(args, exec) {
       const task = args.task.trim()
       if (task.length === 0) projectError('invalid', 'task must not be empty')
-      const delegated = applyProjectAction(board, {
-        type: 'delegate',
-        projectId: args.projectId,
-        worker: args.worker,
-        task,
-      })
-      const worker = delegated.projects.find((project) => project.id === args.projectId)!.workers.at(-1)!
-      const project = delegated.projects.find((entry) => entry.id === args.projectId)!
+
+      /*
+       * Refuse an impossible delegation before doing any work, but do not commit
+       * yet: `startActivation` awaits, and other transitions may land meanwhile
+       * (the parent may open a second project, or an earlier worker may report).
+       * Committing a board captured before that await would write those changes
+       * away. So the real transition — with the child id already in it — is
+       * applied to the board that exists when the child actually starts.
+       */
+      const checked = board.projects.find((project) => project.id === args.projectId)
+      if (!checked) projectError('not_found', `project ${args.projectId} does not exist`)
+      if (checked!.state !== 'open') projectError('conflict', `project ${checked!.id} is ${checked!.state}; it cannot take work`)
 
       const subagents = subagentsOf(ctx)
       if (!subagents) {
-        // Record the intent, then fail the call: a silent no-op would look like
-        // work in progress on the board while nothing was ever started.
-        await commit(delegated)
         projectError('unavailable', 'delegation needs the dsh subagents service (mount dsh-subagent and a provider)')
       }
 
@@ -229,8 +291,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       try {
         activation = await subagents.startActivation({
           provider: 'spawn',
-          label: `${project.title}: ${worker.role}`,
-          request: { prompt: [{ type: 'text', text: `${project.title}
+          label: `${checked!.title}: ${args.worker}`,
+          request: { prompt: [{ type: 'text', text: `${checked!.title}
 
 ${task}` }], parent: exec.agent },
           signal: exec.signal,
@@ -239,38 +301,38 @@ ${task}` }], parent: exec.agent },
           delivery: 'caller',
         })
       } catch (cause) {
-        await commit(delegated)
         projectError('conflict', `delegation failed: ${cause instanceof Error ? cause.message : 'unknown'}`)
       }
 
-      await commit(applyProjectAction(delegated, {
-        type: 'bind', projectId: args.projectId, workerId: worker.id, childId: activation.childId,
-      }))
+      const delegated = applyProjectAction(board, {
+        type: 'delegate',
+        projectId: args.projectId,
+        worker: args.worker,
+        task,
+        childId: activation.childId,
+      })
+      const worker = delegated.projects.find((entry) => entry.id === args.projectId)!.workers.at(-1)!
+      await commit(delegated)
 
-      // Settle the board from the child's real result, so a finish does not
-      // depend on the model remembering to report.
       /*
-       * The settlement handler must read the *current* board, not the one
-       * captured when delegation started: other turns may have opened projects
-       * in between, and reporting against a stale board would drop them.
+       * Settle the board from the child's real result, so a finish does not
+       * depend on the model remembering to report, and wake the Boss with it.
+       *
+       * `delivery: 'caller'` buys a clean result here, but it also means dsh
+       * sends no completion notice. The Boss usually answers the user and ends
+       * its turn long before a worker finishes, so without this wake-up the
+       * report would sit on the board unseen. `followup` (not `inject`) is what
+       * starts a turn on an idle agent; `inject` would park the text until the
+       * user happened to speak next.
        */
-      const settle = (state: 'succeeded' | 'failed', summary: string): void => {
-        const reported = applyProjectAction(board, {
-          type: 'report',
-          projectId: args.projectId,
-          workerId: worker.id,
-          state,
-          summary: summary.slice(0, 500),
-        })
-        void commit(reported)
-      }
+      const boss = exec.agent
       void activation.result.then((result) => {
         const text = Array.isArray(result.output)
           ? result.output.map((block) => (block as { text?: string }).text ?? '').join(' ').trim()
           : ''
-        settle('succeeded', text)
+        void settleWorker(args.projectId, worker.id, 'succeeded', text, boss)
       }).catch((cause: unknown) => {
-        settle('failed', cause instanceof Error ? cause.message : 'delegation failed')
+        void settleWorker(args.projectId, worker.id, 'failed', cause instanceof Error ? cause.message : 'delegation failed', boss)
       })
 
       return { projectId: args.projectId, workerId: worker.id, state: worker.state, childId: activation.childId }
@@ -279,8 +341,13 @@ ${task}` }], parent: exec.agent },
 
   ctx.tools.register(defineTool({
     name: 'project_status',
-    description: 'Read the current project board: projects, workers, and their states.',
-    parameters: {},
+    description: [
+      'Read the project board: projects, each worker, and what each worker reported.',
+      'Pass projectId to read one project in detail.',
+    ].join(' '),
+    parameters: {
+      projectId: { type: 'string', description: 'Read only this project.' },
+    },
     output: {
       schema: {
         type: 'object',
@@ -293,7 +360,22 @@ ${task}` }], parent: exec.agent },
                 id: { type: 'string' },
                 title: { type: 'string' },
                 state: { type: 'string' },
-                workers: { type: 'integer' },
+                outcome: { type: 'string' },
+                workers: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      id: { type: 'string' },
+                      role: { type: 'string' },
+                      state: { type: 'string' },
+                      summary: { type: 'string' },
+                      /** Present once the dsh child exists; use it to message or interrupt. */
+                      childId: { type: 'string' },
+                    },
+                    additionalProperties: false,
+                  },
+                },
               },
               additionalProperties: false,
             },
@@ -303,22 +385,39 @@ ${task}` }], parent: exec.agent },
       },
       render: (_args, value) => {
         const projects = value.projects ?? []
+        if (projects.length === 0) return [{ type: 'text', text: `no ${label} recorded` }]
         return [{
           type: 'text',
-          text: projects.length === 0
-            ? `no open ${label}`
-            : projects.map((project) =>
-              `${project.id} ${project.title} — ${project.state}, ${project.workers} worker(s)`).join('\n'),
+          text: projects.map((project) => [
+            `${project.id} ${project.title} — ${project.state}`,
+            ...(project.outcome ? [`  outcome: ${project.outcome}`] : []),
+            ...(project.workers ?? []).map((worker) =>
+              `  ${worker.id} ${worker.role} — ${worker.state}`
+              + `${worker.summary ? `: ${worker.summary}` : ''}`
+              + `${worker.childId ? ` [child ${worker.childId}]` : ''}`),
+          ].join('\n')).join('\n'),
         }]
       },
     },
-    async execute() {
+    async execute(args) {
+      const wanted = args.projectId?.trim()
+      const projects = wanted
+        ? board.projects.filter((project) => project.id === wanted)
+        : board.projects
+      if (wanted && projects.length === 0) projectError('not_found', `project ${wanted} does not exist`)
       return {
-        projects: board.projects.map((project) => ({
+        projects: projects.map((project) => ({
           id: project.id,
           title: project.title,
           state: project.state,
-          workers: project.workers.length,
+          outcome: project.outcome ?? '',
+          workers: project.workers.map((worker) => ({
+            id: worker.id,
+            role: worker.role,
+            state: worker.state,
+            summary: worker.summary ?? '',
+            childId: worker.childId ?? '',
+          })),
         })),
       }
     },
@@ -348,7 +447,7 @@ ${task}` }], parent: exec.agent },
         text: `${value.projectId}: ${value.workersDone} worker(s) settled (${value.state})`,
       }],
     },
-    async execute(args, exec) {
+    async execute(args) {
       const next = applyProjectAction(board, {
         type: 'report',
         projectId: args.projectId,
@@ -358,18 +457,9 @@ ${task}` }], parent: exec.agent },
       })
       await commit(next)
       const project = next.projects.find((entry) => entry.id === args.projectId)!
-      // Nudge the Boss only when the whole project settles: a per-worker wake-up
-      // would interrupt the user mid-sentence for information they did not ask for.
-      if (project.state === 'done') {
-        try {
-          exec.agent?.inject(createUserMessage({
-            content: [{ type: 'text', text: `Conchbase: ${project.title} settled; all workers reported.` }],
-            source: { kind: 'conchbase-boss' },
-          }))
-        } catch {
-          // A disposed agent is not an error worth failing the report for.
-        }
-      }
+      // No wake-up here: this call is the Boss reporting *itself*, so it is
+      // already awake. The wake-up that matters comes from a child settling in
+      // the background, and `settleWorker` owns that path.
       return {
         projectId: project.id,
         workersDone: project.workers.filter((worker) => worker.state !== 'running').length,

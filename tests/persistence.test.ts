@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { applyProjectAction, createProjectBoard } from '../src/board.js'
 import { fromStored, toStored, type BoardStore } from '../src/store.js'
+import { openBoardStore, type StorageDomainLike } from '../src/domain-store.js'
 
 /** An in-memory backend with the same contract as a real one. */
 function memoryStore(): BoardStore & { rows: Map<string, unknown> } {
@@ -59,4 +60,48 @@ test('round-tripping preserves every field the board exposes', () => {
   const project = board.projects[0]!
   const restored = fromStored(project.id, toStored(project))
   assert.deepEqual(restored, project)
+})
+
+test('a restart resumes ids past the highest persisted project', async () => {
+  const store = memoryStore()
+  // Simulate a long-lived runtime: three projects, the first closed.
+  let board = applyProjectAction(createProjectBoard(), { type: 'open', title: 'one', scope: null })
+  board = applyProjectAction(board, { type: 'open', title: 'two', scope: null })
+  board = applyProjectAction(board, { type: 'open', title: 'three', scope: null })
+  for (const project of board.projects) await store.save(project)
+  assert.deepEqual(board.projects.map((p) => p.id), ['proj_1', 'proj_2', 'proj_3'])
+
+  const restored = Object.freeze({
+    projects: Object.freeze(await store.load()),
+    sequence: Math.max(...(await store.load()).map((p) => Number(/^proj_(\d+)$/.exec(p.id)?.[1] ?? 0))),
+  })
+  const next = applyProjectAction(restored, { type: 'open', title: 'four', scope: null })
+  assert.equal(next.projects.at(-1)!.id, 'proj_4', 'a restart must not reuse proj_1')
+  assert.doesNotMatch(next.projects.at(-1)!.id, /NaN/)
+})
+
+test('the domain adapter reads a table whose keys() is a one-shot iterator', async () => {
+  // dsh's real KvTable.keys() returns an IterableIterator, not an array. A fake
+  // that answers arrays hides the bug where the iterator is consumed twice and
+  // every restart comes back empty.
+  const rows = new Map<string, unknown>([
+    ['proj_1', { title: 'kept', scope: null, state: 'open', outcome: null, workers: [] }],
+  ])
+  const facility: StorageDomainLike = {
+    async open() {
+      return {
+        table: () => ({
+          get: (key: string) => rows.get(key),
+          put: async (key: string, value: unknown) => { rows.set(key, value) },
+          delete: async (key: string) => rows.delete(key),
+          keys: () => rows.keys(),
+        }),
+        close: async () => {},
+      }
+    },
+  }
+  const { store } = await openBoardStore(facility)
+  const loaded = await store.load()
+  assert.equal(loaded.length, 1)
+  assert.equal(loaded[0]!.title, 'kept')
 })

@@ -16,7 +16,7 @@ can answer "so what happened?" without replaying a chat transcript.
 | `project_open` | state | Open a project; refuses a duplicate open goal |
 | `project_delegate` | state + spawn | Start a real dsh subagent for one concrete task |
 | `project_report` | state | Record a worker's outcome; settles the project when the last worker reports |
-| `project_status` | read | Read the board: projects, worker counts, states |
+| `project_status` | read | Read the board: projects, each worker, and each worker's report |
 | `project_close` | state | Close a project with a one-line outcome |
 
 `project_report` injects a notice into the Boss conversation exactly once, when
@@ -55,9 +55,19 @@ remembering to report: a finished child reports `succeeded`, a thrown
 activation reports `failed`. That is why a Boss turn never has to wait for work
 to finish, and why "did it actually run?" is answerable later.
 
+When that result arrives while the Boss is idle, the plugin sends the Boss a
+`followup` carrying the worker's report. This is the part that makes background
+work actually land in the conversation: `delivery: 'caller'` means dsh sends no
+completion notice, and an `inject` would sit in the inbox until the user spoke
+next. Only the report that settles the project wakes the Boss, so two workers
+finishing together do not queue two identical turns.
+
+`project_status` returns each worker's state, its report, and its dsh child id,
+so the Boss can message or interrupt a child that is still running.
+
 If the `subagents` service is not mounted, `project_delegate` records the intent
-and then fails the call with `unavailable`. It does not leave a worker that
-looks busy while nothing was started.
+and then fails the call with `unavailable` — without creating a worker that
+would look busy while nothing was started.
 
 ## Persistence
 
@@ -79,10 +89,12 @@ for a readable file tree, `storage-sqlite` for a database:
 `verify-persistence.ts` proves the round trip: open a project, dispose the whole
 app, remount against the same directory, and the project is still there.
 
-`storageDomain` is a required injection. Cordis treats a declared dependency as
-required and waits for it, so declaring it is what makes the facility available
-at apply time. A deployment that does not mount the storage stack should not
-mount this plugin; a test or embedded host can pass an explicit `store` instead.
+`storageDomain` and `subagents` are read with `ctx.get()`, not declared in
+`inject`. That is deliberate: Cordis treats a declared dependency as required
+and *parks the plugin* when it is missing, so listing an optional service here
+would take the whole board down — including the tools that need neither. Without
+storage the board stays in memory; without subagents `project_delegate` fails
+loudly.
 
 ## Persistence seam
 
@@ -111,10 +123,10 @@ Deliberate constraints:
 
 ## Status
 
-Early but working: delegation is real and the board persists through the
-host-provided store. The `dsh-storage-domain` adapter is the next step; the
-store seam it targets is already in place. See [verify.ts](verify.ts) for the end-to-end proof that dsh mounts
-the plugin and exposes exactly these five tools.
+Working: delegation spawns a real dsh child and the board persists through
+`storage-domain`. See [verify.ts](verify.ts) for the proof that dsh mounts the
+plugin and exposes exactly these five tools, and
+[verify-persistence.ts](verify-persistence.ts) for the remount round trip.
 
 ## License
 

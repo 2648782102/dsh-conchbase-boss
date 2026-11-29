@@ -64,3 +64,18 @@ test('binding a child id does not change the project state', () => {
   assert.equal(board.projects[0]!.workers[0]!.childId, 'session-abc')
   assert.equal(board.projects[0]!.state, 'open', 'binding is bookkeeping, not progress')
 })
+
+test('a delegation that already spawned its child binds the id in one transition', () => {
+  let board = applyProjectAction(createProjectBoard(), open('atomic'))
+  const projectId = board.projects[0]!.id
+  board = applyProjectAction(board, {
+    type: 'delegate',
+    projectId,
+    worker: 'w',
+    task: 't',
+    childId: 'session-xyz',
+  })
+  const worker = board.projects[0]!.workers[0]!
+  assert.equal(worker.childId, 'session-xyz')
+  assert.equal(worker.state, 'running')
+})
