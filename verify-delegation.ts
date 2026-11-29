@@ -24,15 +24,19 @@ interface Activation {
   dispose(): Promise<void>
 }
 const started: { label: string; prompt: string }[] = []
-let release: (() => void) | undefined
-const gate = new Promise<void>((resolve) => { release = resolve })
+let settleChild: ((text: string) => void) | undefined
+let failChild: ((error: Error) => void) | undefined
+const childText = new Promise<string>((resolve, reject) => {
+  settleChild = resolve
+  failChild = reject
+})
 
 app.provide('subagents' as never, {
   async startActivation(spec: { label: string; request: { prompt: { text: string }[] } }): Promise<Activation> {
     started.push({ label: spec.label, prompt: spec.request.prompt.map((block) => block.text).join('') })
     return {
       childId: 'child-1',
-      result: gate.then(() => ({ output: [{ type: 'text', text: 'the worker did the thing' }] })),
+      result: childText.then((text) => ({ output: [{ type: 'text', text }] })),
       dispose: async () => {},
     }
   },
@@ -42,7 +46,10 @@ await app.plugin(Boss as never, {} as never)
 const tools = (app as unknown as { tools: { get(name: string): { execute(args: unknown, exec: unknown): Promise<unknown> } } }).tools
 const exec = () => ({ signal: new AbortController().signal, agent: undefined })
 
-const opened = await tools.get('project_open').execute({ title: 'Delegation proof' }, exec()) as { id: string }
+const openProject = async (title: string) => tools.get('project_open').execute({ title }, exec()) as Promise<{ id: string }>
+const closeProject = async (projectId: string) => tools.get('project_close').execute({ projectId }, exec())
+
+const opened = await openProject('Delegation proof')
 assert.equal(opened.id, 'proj_1', 'the first project id is proj_1, never proj_NaN')
 
 const wakes: string[] = []
@@ -65,7 +72,10 @@ assert.equal(running.projects[0]!.state, 'open')
 assert.equal(running.projects[0]!.workers[0]!.childId, 'child-1')
 assert.equal(running.projects[0]!.workers[0]!.state, 'running')
 
-release!()
+// A long report must survive intact: a real worker's conclusion arrived as a
+// multi-paragraph answer and a 500-character cap cut it mid-sentence.
+const longReport = `${'a'.repeat(1500)} THE-CONCLUSION-IS-HERE`
+settleChild!(longReport)
 await new Promise((resolve) => setTimeout(resolve, 50))
 
 const settled = await tools.get('project_status').execute({ projectId: 'proj_1' }, exec()) as {
@@ -73,9 +83,30 @@ const settled = await tools.get('project_status').execute({ projectId: 'proj_1' 
 }
 assert.equal(settled.projects[0]!.state, 'done', 'the child result settles the project')
 assert.equal(settled.projects[0]!.workers[0]!.state, 'succeeded')
-assert.equal(settled.projects[0]!.workers[0]!.summary, 'the worker did the thing')
+assert.equal(settled.projects[0]!.workers[0]!.summary, longReport, 'a long report is kept whole')
 assert.equal(wakes.length, 1, 'the Boss is woken exactly once with the result')
-assert.match(wakes[0]!, /the worker did the thing/, 'the wake-up carries the worker report')
+assert.match(wakes[0]!, /THE-CONCLUSION-IS-HERE/, 'the wake-up carries the end of the report too')
+
+// Closed history must not consume the open-project budget, or a long-lived
+// install would eventually refuse all new work at 32 projects.
+for (let index = 0; index < 40; index += 1) {
+  const project = await openProject(`history ${index}`)
+  await closeProject(project.id)
+}
+const nextProject = await openProject('after history')
+assert.match(nextProject.id, /^proj_\d+$/, 'opening still works after 40 closed projects')
+
+const active = await tools.get('project_status').execute({}, exec()) as {
+  projects: { id: string; state: string }[]
+}
+assert.ok(
+  active.projects.every((project) => project.state !== 'closed'),
+  'status omits closed history by default',
+)
+const withHistory = await tools.get('project_status').execute({ includeClosed: true }, exec()) as {
+  projects: { id: string; state: string }[]
+}
+assert.ok(withHistory.projects.length > active.projects.length, 'includeClosed returns the history')
 
 await (app as unknown as { fiber: { dispose(): Promise<void> } }).fiber.dispose()
 console.log('PASS: delegate → bind → settle from the child result → one follow-up wakes the Boss')

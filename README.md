@@ -63,7 +63,10 @@ next. Only the report that settles the project wakes the Boss, so two workers
 finishing together do not queue two identical turns.
 
 `project_status` returns each worker's state, its report, and its dsh child id,
-so the Boss can message or interrupt a child that is still running.
+so the Boss can message or interrupt a child that is still running. By default
+it returns only projects that are still open; `includeClosed` adds history, and
+`projectId` narrows it to one project. Closed projects do not count against the
+32-open-project bound, so a long-lived install does not slowly become unusable.
 
 If the `subagents` service is not mounted, `project_delegate` records the intent
 and then fails the call with `unavailable` — without creating a worker that

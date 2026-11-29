@@ -93,8 +93,27 @@ export interface Config {
   boardLabel?: string
 }
 
-/** Projects are in-memory until a host persists them; bounded so a leak is visible. */
-const MAX_PROJECTS = 32
+/**
+ * A bound on *live* projects, so a leak is visible without one long-running
+ * install eventually refusing all new work.
+ *
+ * Closed projects do not count: they are history, and counting them would turn
+ * a normal decade of use into a hard stop at 32. They are still bounded by disk.
+ */
+const MAX_OPEN_PROJECTS = 32
+
+/**
+ * A worker's report is a summary, not a transcript, but 500 characters cut a
+ * real answer mid-sentence (observed in production: the conclusion was the part
+ * that got dropped). This bound keeps one record small enough to rewrite cheaply
+ * while still carrying a full paragraph plus its reasoning.
+ */
+const MAX_SUMMARY = 4000
+
+function boundedSummary(summary: string): string {
+  const trimmed = summary.trim()
+  return trimmed.length <= MAX_SUMMARY ? trimmed : `${trimmed.slice(0, MAX_SUMMARY)}…`
+}
 
 function projectError(code: string, message: string): never {
   throw new HarnessError(message, code)
@@ -175,7 +194,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       projectId,
       workerId,
       state,
-      summary: summary.slice(0, 500),
+      summary: boundedSummary(summary),
     })
     await commit(next)
 
@@ -232,7 +251,10 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     async execute(args) {
       const title = args.title.trim()
       if (title.length === 0) projectError('invalid', 'title must not be empty')
-      if (board.projects.length >= MAX_PROJECTS) projectError('conflict', `at most ${MAX_PROJECTS} projects may be open`)
+      const open = board.projects.filter((project) => project.state !== 'closed').length
+      if (open >= MAX_OPEN_PROJECTS) {
+        projectError('conflict', `${open} projects are still open; close one before opening another`)
+      }
       const next = applyProjectAction(board, { type: 'open', title, scope: args.scope ?? null })
       await commit(next)
       return { id: next.projects.at(-1)!.id, title, state: next.projects.at(-1)!.state }
@@ -343,10 +365,12 @@ ${task}` }], parent: exec.agent },
     name: 'project_status',
     description: [
       'Read the project board: projects, each worker, and what each worker reported.',
-      'Pass projectId to read one project in detail.',
+      'By default only projects that are still open (open or done) are returned;',
+      'pass projectId for one project, or includeClosed to see history.',
     ].join(' '),
     parameters: {
       projectId: { type: 'string', description: 'Read only this project.' },
+      includeClosed: { type: 'boolean', description: 'Include projects that are already closed.' },
     },
     output: {
       schema: {
@@ -401,9 +425,12 @@ ${task}` }], parent: exec.agent },
     },
     async execute(args) {
       const wanted = args.projectId?.trim()
+      // Closed projects are history. Returning them by default makes every
+      // status call grow with the install's age, which eventually crowds the
+      // context the Boss needs for the work at hand.
       const projects = wanted
         ? board.projects.filter((project) => project.id === wanted)
-        : board.projects
+        : board.projects.filter((project) => args.includeClosed === true || project.state !== 'closed')
       if (wanted && projects.length === 0) projectError('not_found', `project ${wanted} does not exist`)
       return {
         projects: projects.map((project) => ({
@@ -453,7 +480,7 @@ ${task}` }], parent: exec.agent },
         projectId: args.projectId,
         workerId: args.workerId,
         state: args.state,
-        summary: args.summary.slice(0, 500),
+        summary: boundedSummary(args.summary),
       })
       await commit(next)
       const project = next.projects.find((entry) => entry.id === args.projectId)!
