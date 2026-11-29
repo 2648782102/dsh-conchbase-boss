@@ -17,9 +17,9 @@ import {
   applyProjectAction,
   createProjectBoard,
   type ProjectBoard,
-} from './board.ts'
-import type { BoardStore } from './store.ts'
-import { openBoardStore, type StorageDomainLike } from './domain-store.ts'
+} from './board.js'
+import type { BoardStore } from './store.js'
+import { openBoardStore, type StorageDomainLike } from './domain-store.js'
 
 export const name = 'conchbase-boss'
 

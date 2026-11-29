@@ -15,7 +15,7 @@ import * as Executor from '@deepseek-ai/dsh-tool-executor-native'
 import * as StorageModule from '@deepseek-ai/dsh-storage'
 import * as StorageJson from '@deepseek-ai/dsh-storage-json'
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
-import * as BossNs from './src/index.ts'
+import * as BossNs from './src/index.js'
 
 const Boss = (BossNs as { default?: unknown }).default ?? BossNs
 const directory = mkdtempSync(path.join(tmpdir(), 'cb-boss-'))

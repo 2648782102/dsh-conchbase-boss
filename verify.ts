@@ -15,7 +15,7 @@ import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import * as BossNs from './src/index.ts'
+import * as BossNs from './src/index.js'
 
 const Boss = (BossNs as { default?: unknown }).default ?? BossNs
 const app = new Context()

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { applyProjectAction, createProjectBoard } from '../src/board.ts'
+import { applyProjectAction, createProjectBoard } from '../src/board.js'
 
 const open = (title: string, scope: string | null = null) => ({ type: 'open' as const, title, scope })
 

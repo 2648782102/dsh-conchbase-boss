@@ -12,8 +12,8 @@
  */
 import { z } from 'zod'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
-import type { Project } from './board.ts'
-import { fromStored, toStored, type BoardStore, type StoredProject } from './store.ts'
+import type { Project } from './board.js'
+import { fromStored, toStored, type BoardStore, type StoredProject } from './store.js'
 
 /** Every persisted worker; nullable fields are explicit so a round-trip is lossless. */
 const workerSchema = z.object({

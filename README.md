@@ -29,6 +29,12 @@ mid-sentence for information they did not ask for.
 pnpm add dsh-conchbase-boss
 ```
 
+The package ships compiled JavaScript under `lib/`. That is not a preference:
+Node refuses to strip TypeScript types for files inside `node_modules`
+(`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`), so a plugin that publishes
+`src/*.ts` cannot be loaded by a real deployment even though it runs under
+`tsx` in tests. Run `pnpm build` before publishing.
+
 Mount it in a preset next to the tools service and a tool executor:
 
 ```yaml

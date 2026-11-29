@@ -11,7 +11,7 @@
  * about than a diff. `save` resolves only after the backend acknowledges the
  * write, so a caller may treat resolution as durability.
  */
-import type { ProjectBoard, Project } from './board.ts'
+import type { ProjectBoard, Project } from './board.js'
 
 /** The persistence seam, as this plugin uses it. Narrow on purpose. */
 export interface BoardStore {

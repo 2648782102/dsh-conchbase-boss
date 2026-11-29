@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { applyProjectAction, createProjectBoard } from '../src/board.ts'
-import { fromStored, toStored, type BoardStore } from '../src/store.ts'
+import { applyProjectAction, createProjectBoard } from '../src/board.js'
+import { fromStored, toStored, type BoardStore } from '../src/store.js'
 
 /** An in-memory backend with the same contract as a real one. */
 function memoryStore(): BoardStore & { rows: Map<string, unknown> } {
