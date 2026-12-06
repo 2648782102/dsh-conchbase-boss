@@ -33,6 +33,8 @@ const childText = new Promise<string>((resolve, reject) => {
 
 /** Children whose settlement the test releases by hand, keyed by label. */
 const held = new Map<string, (text: string) => void>()
+/** Children released with a full result, for stop reasons other than success. */
+const heldAborted = new Map<string, (result: { output: { type: string; text: string }[]; stopReason: string; diagnostic?: string }) => void>()
 
 app.provide('subagents' as never, {
   async startActivation(spec: { label: string; request: { prompt: { text: string }[] } }): Promise<Activation> {
@@ -47,8 +49,15 @@ app.provide('subagents' as never, {
       childId: isFirst ? 'child-1' : `child-${started.length}`,
       result: isFirst
         ? childText.then((text) => ({ output: [{ type: 'text', text }] }))
-        : new Promise((resolve) => { held.set(key, resolve) }).then((text) => ({
-          output: [{ type: 'text', text: text as string }],
+        : new Promise<{ text?: string; stopReason?: string; diagnostic?: string }>((resolve) => {
+          held.set(key, (text) => resolve({ text }))
+          heldAborted.set(key, (result) => resolve(result))
+        }).then((settled) => ({
+          output: settled.text === undefined
+            ? (settled as { output?: { type: string; text: string }[] }).output ?? []
+            : [{ type: 'text' as const, text: settled.text }],
+          stopReason: settled.stopReason ?? 'completed',
+          diagnostic: settled.diagnostic,
         })),
       dispose: async () => {},
     }
@@ -198,6 +207,34 @@ await new Promise((resolve) => setTimeout(resolve, 120))
 assert.equal(raceWakes.length, 2, 'a second round wakes the Boss again')
 const secondWake = JSON.stringify(raceWakes[1])
 assert.match(secondWake, /third/, 'the second wake reports the new round')
+
+/*
+ * An interrupted run must not be recorded as success.
+ *
+ * dsh resolves an interrupted child normally, with `stopReason: 'aborted'` and
+ * whatever the model had said so far — often a preamble like "I'll run it".
+ * Reading only the output recorded that as `succeeded` in a real run, which is
+ * the worst possible lie: the board said the task was done.
+ */
+const aborted = await openProject('aborted proof')
+await tools.get('project_delegate').execute(
+  { projectId: aborted.id, worker: 'interrupted', task: 'long job' },
+  { signal: new AbortController().signal, agent: boss },
+)
+const abortedKey = [...held.keys()].find((key) => key.startsWith('aborted proof:'))
+assert.ok(abortedKey, 'the interrupted worker started')
+heldAborted.get(abortedKey!)!({
+  output: [{ type: 'text', text: "I'll run the command and time it." }],
+  stopReason: 'aborted',
+})
+await new Promise((resolve) => setTimeout(resolve, 120))
+
+const abortedState = await tools.get('project_status').execute({ projectId: aborted.id }, exec()) as {
+  projects: { workers: { state: string; summary: string }[] }[]
+}
+const interrupted = abortedState.projects[0]!.workers[0]!
+assert.equal(interrupted.state, 'failed', 'an interrupted run did not succeed')
+assert.match(interrupted.summary, /aborted/, 'the record says why it ended')
 
 await (app as unknown as { fiber: { dispose(): Promise<void> } }).fiber.dispose()
 console.log('PASS: delegate → bind → settle from the child result → one follow-up wakes the Boss')

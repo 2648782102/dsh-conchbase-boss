@@ -38,7 +38,16 @@ export const inject = ['tools'] as const
 
 interface SubagentActivation {
   readonly childId: string
-  readonly result: Promise<{ readonly output: readonly unknown[] }>
+  readonly result: Promise<{
+    readonly output: readonly unknown[]
+    /**
+     * Why the run ended. A child that was interrupted or hit its token ceiling
+     * still resolves, so this — not the presence of output — decides success.
+     */
+    readonly stopReason?: string
+    /** Provider-authored failure detail, already sanitized. */
+    readonly diagnostic?: string
+  }>
   dispose(): Promise<void>
 }
 
@@ -460,7 +469,20 @@ ${task}` }],
         const text = Array.isArray(result.output)
           ? result.output.map((block) => (block as { text?: string }).text ?? '').join(' ').trim()
           : ''
-        void settleWorker(args.projectId, worker.id, 'succeeded', text, boss)
+        /*
+         * A child that was interrupted, refused, or ran out of tokens still
+         * resolves — it just stops for a reason other than `completed`. Reading
+         * only its output recorded an aborted run as `succeeded`, with a
+         * summary that was the model clearing its throat before the work. The
+         * stop reason is what says whether the task actually finished.
+         */
+        const finished = result.stopReason === undefined || result.stopReason === 'completed'
+        if (finished) {
+          void settleWorker(args.projectId, worker.id, 'succeeded', text, boss)
+          return
+        }
+        const why = result.diagnostic?.trim() || `the run ended with \`${result.stopReason}\``
+        void settleWorker(args.projectId, worker.id, 'failed', why, boss)
       }).catch((cause: unknown) => {
         void settleWorker(args.projectId, worker.id, 'failed', cause instanceof Error ? cause.message : 'delegation failed', boss)
       })

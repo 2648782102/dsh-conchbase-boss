@@ -195,6 +195,11 @@ Deliberate constraints:
   settle that worker, so the board marks it `unknown` — visible as lost rather
   than as work in progress — and the Boss can report it or delegate again. The
   reconciliation runs once at mount, against the agents that actually exist.
+- **Success means `stopReason: completed`, not "it returned output".** dsh
+  resolves an interrupted, refused, or token-capped child normally, with the
+  text it had produced so far — often a preamble like "I'll run it". Reading
+  only the output recorded an interrupted run as succeeded, so the stop reason
+  decides, and a non-`completed` result stores the reason instead of a report.
 - **A closed project cannot be closed into a lie.** Closing while a worker runs
   is refused: the outcome would be written without the result the project is
   waiting for. A report that arrives after closing is still recorded, but it
