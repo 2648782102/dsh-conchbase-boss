@@ -52,6 +52,9 @@ export interface StoredProject {
     readonly state: string
     readonly summary: string | null
     readonly childId: string | null
+    readonly stage: string
+    readonly reviews: string | null
+    readonly reviewedBy: string | null
   }[]
   readonly outcome: string | null
 }
@@ -69,6 +72,9 @@ export function toStored(project: Project): StoredProject {
       state: worker.state,
       summary: worker.summary,
       childId: worker.childId,
+      stage: worker.stage,
+      reviews: worker.reviews,
+      reviewedBy: worker.reviewedBy,
     })),
   }
 }
@@ -87,6 +93,14 @@ export function fromStored(id: string, stored: StoredProject): Project {
       state: worker.state as Project['workers'][number]['state'],
       summary: worker.summary,
       childId: worker.childId,
+      /*
+       * Records written before stages existed carry no `stage`. They were all
+       * work, never reviews, so defaulting keeps an old board readable instead
+       * of failing the whole load on a schema mismatch.
+       */
+      stage: (worker.stage ?? 'work') as Project['workers'][number]['stage'],
+      reviews: worker.reviews ?? null,
+      reviewedBy: worker.reviewedBy ?? null,
     }))),
   })
 }

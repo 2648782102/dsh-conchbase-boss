@@ -38,7 +38,12 @@ const opened = await tools.get('project_open').execute({ title: '记住这件事
 const text = await read()
 assert.match(text, /proj_1/, 'the open project is in the prompt without a tool call')
 assert.match(text, /记住这件事/)
-assert.match(text, /responsible/, 'it is framed as the Boss\'s own state')
+assert.match(text, /your projects/i, 'it is framed as the Boss\'s own state')
+assert.match(text, /unverified/, 'the prompt names the step that is actually outstanding')
+
+// The prompt is a status line, not a transcript: a worker's report belongs on
+// the board, one tool call away, so the conversation has room for the user.
+assert.doesNotMatch(text, /summary/i, 'the prompt does not quote worker reports')
 
 await tools.get('project_close').execute({ projectId: opened.id, outcome: 'done' }, exec)
 assert.equal(await read(), '', 'closed projects are history, not a growing prompt')

@@ -27,6 +27,28 @@ agents.
 | write / edit / bash | **no** | yes |
 | delegation | yes | **no** |
 
+### Work is not done until it is checked
+
+A worker finishing is not the end of a task. Anything that produced something
+is `unverified`, and the project sits at `review` until a verification pass
+runs:
+
+```
+project_delegate { projectId, worker: '测试', task: '复现并核对', stage: 'review', reviews: 'work_2' }
+```
+
+The reviewer receives the original task and what the other worker claimed, and
+is told to reproduce rather than trust. Its verdict is a **structured value**
+(`passed` / `failed`), not prose — a reviewer can write "failed" and still
+finish normally, so reading a paragraph to decide whether work passed would be
+guessing. A `failed` verdict clears the link and sends the work back; only a
+`passed` verdict settles the project.
+
+The Boss's own job is the conversation and the decision. It does not carry the
+transcript of what every worker wrote: its prompt context is a status line per
+project (how many running, unverified, lost), and it reads a report when the
+user asks about one.
+
 Neither side is trusted to police itself: a worker cannot open a project
 because it has no such tool, and the Boss cannot make a change because its
 composition has no write tool and `denyTools` refuses named mutations at call

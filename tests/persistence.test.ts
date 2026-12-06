@@ -129,3 +129,36 @@ test('a restart does not reuse a worker id', async () => {
   assert.notEqual(second.id, workerId, 'a restart must not reuse work_2')
   assert.equal(second.id, 'work_3')
 })
+
+test('review links survive a round trip', () => {
+  let board = applyProjectAction(createProjectBoard(), { type: 'open', title: 'links', scope: null })
+  const projectId = board.projects[0]!.id
+  board = applyProjectAction(board, { type: 'delegate', projectId, worker: 'dev', task: 'build' })
+  const devId = board.projects[0]!.workers[0]!.id
+  board = applyProjectAction(board, {
+    type: 'delegate', projectId, worker: 'qa', task: 'check', stage: 'review', reviews: devId,
+  })
+  const project = board.projects[0]!
+  const restored = fromStored(project.id, toStored(project))
+  assert.deepEqual(restored, project)
+  assert.equal(restored.workers[0]!.reviewedBy, restored.workers[1]!.id)
+  assert.equal(restored.workers[1]!.reviews, devId)
+  assert.equal(restored.workers[1]!.stage, 'review')
+})
+
+test('a record written before stages existed still loads', () => {
+  // Real boards on disk predate these fields; refusing the whole load would
+  // lose every project over a schema addition.
+  const legacy = {
+    title: 'old',
+    scope: null,
+    state: 'open',
+    outcome: null,
+    workers: [{
+      id: 'work_2', role: 'a', task: 't', state: 'running', summary: null, childId: 'c',
+    }],
+  } as never
+  const restored = fromStored('proj_1', legacy)
+  assert.equal(restored.workers[0]!.stage, 'work', 'missing stage reads as work, never as review')
+  assert.equal(restored.workers[0]!.reviewedBy, null)
+})

@@ -11,7 +11,12 @@
  * action, so it can be tested without a session, a clock, or a model.
  */
 
-export type ProjectState = 'open' | 'done' | 'closed'
+/**
+ * `review` means every worker has reported but at least one result has not
+ * been verified: there is a next step, and the Boss should assign it rather
+ * than tell the user the job is finished.
+ */
+export type ProjectState = 'open' | 'review' | 'done' | 'closed'
 /**
  * `unknown` is what a `running` worker becomes when the run that would have
  * reported it is gone: the process restarted, or the child was disposed
@@ -19,6 +24,15 @@ export type ProjectState = 'open' | 'done' | 'closed'
  * nothing is actually doing, and the Boss can see it needs a decision.
  */
 export type WorkerState = 'running' | 'succeeded' | 'failed' | 'blocked' | 'unknown'
+
+/**
+ * What the next step on this worker is, as far as the Boss is concerned.
+ *
+ * `review` is the one that matters for a real job: work that produced something
+ * is not done, it is *awaiting verification*. Recording that explicitly is what
+ * stops "the worker said it finished" from being treated as "the thing works".
+ */
+export type WorkerStage = 'work' | 'review'
 
 export interface Worker {
   readonly id: string
@@ -28,6 +42,12 @@ export interface Worker {
   readonly summary: string | null
   /** dsh child session id once the delegation actually started. */
   readonly childId: string | null
+  /** `work` produced something; `review` is checking whether it is any good. */
+  readonly stage: WorkerStage
+  /** The worker whose output this one verifies, when `stage` is `review`. */
+  readonly reviews: string | null
+  /** The worker that should verify this one's output, when one was assigned. */
+  readonly reviewedBy: string | null
 }
 
 export interface Project {
@@ -53,6 +73,12 @@ export type ProjectAction =
     readonly task: string
     /** Set when the dsh child already exists, so delegation and binding are one transition. */
     readonly childId?: string | null
+    /** `review` for a verification pass over an existing worker's output. */
+    readonly stage?: WorkerStage
+    /** The worker being verified; required for `review`. */
+    readonly reviews?: string | null
+    /** Worker that will verify this one's output, when known up front. */
+    readonly reviewedBy?: string | null
   }
   | { readonly type: 'report'; readonly projectId: string; readonly workerId: string; readonly state: string; readonly summary: string }
   | { readonly type: 'bind'; readonly projectId: string; readonly workerId: string; readonly childId: string }
@@ -132,6 +158,13 @@ export function applyProjectAction(board: ProjectBoard, action: ProjectAction): 
        * two would split one decision record into two. Only `closed` is terminal.
        */
       if (project.state === 'closed') fail(`project ${project.id} is closed; it cannot take work`)
+      const stage = action.stage ?? 'work'
+      if (stage === 'review' && !action.reviews) {
+        fail('a review must name the worker whose output it verifies')
+      }
+      if (action.reviews && !project.workers.some((entry) => entry.id === action.reviews)) {
+        fail(`worker ${action.reviews} is not part of ${project.id}`)
+      }
       const worker: Worker = Object.freeze({
         id: `work_${sequence}`,
         role: action.worker,
@@ -139,11 +172,33 @@ export function applyProjectAction(board: ProjectBoard, action: ProjectAction): 
         state: 'running' as const,
         summary: null,
         childId: action.childId ?? null,
+        stage,
+        reviews: action.reviews ?? null,
+        /*
+         * `reviewedBy` answers "who will check me?", so it can only be set on a
+         * work item, and naming one should name a real worker.
+         */
+        reviewedBy: null,
       })
+      if (action.reviewedBy && !project.workers.some((entry) => entry.id === action.reviewedBy)) {
+        fail(`worker ${action.reviewedBy} is not part of ${project.id}`)
+      }
+      const linked: Worker = action.reviewedBy && stage === 'work'
+        ? Object.freeze({ ...worker, reviewedBy: action.reviewedBy })
+        : worker
+      /*
+       * A review links itself to its target from both sides, so the record
+       * answers "who was supposed to check this?" even if the check never runs.
+       */
+      const workers = project.workers.map((entry) => entry.id === (action.reviews ?? '')
+        // The link stores an id, never a role name: two workers can share a
+        // role, and a rename must not silently point at nobody.
+        ? Object.freeze({ ...entry, reviewedBy: worker.id })
+        : entry)
       return replace(board, project.id, Object.freeze({
         ...project,
         state: 'open' as const,
-        workers: Object.freeze([...project.workers, worker]),
+        workers: Object.freeze([...workers, linked]),
       }), sequence)
     }
     case 'bind': {
@@ -172,10 +227,36 @@ export function applyProjectAction(board: ProjectBoard, action: ProjectAction): 
       const state = action.state === 'succeeded' || action.state === 'failed' || action.state === 'blocked'
         ? action.state
         : fail(`unknown worker state ${action.state}`)
-      const workers = project.workers.map((entry) => entry.id === worker!.id
-        ? Object.freeze({ ...entry, state, summary: action.summary })
-        : entry)
-      const settled = workers.every((entry) => entry.state !== 'running' && entry.state !== 'unknown')
+      /*
+       * A failed review sends the work back. Clearing the link is what makes
+       * the original item `unverified` again, so the project cannot be reported
+       * as finished on the strength of a check that said it was broken.
+       */
+      const target = worker!.stage === 'review' ? worker!.reviews : null
+      const workers = project.workers.map((entry) => {
+        if (entry.id === worker!.id) return Object.freeze({ ...entry, state, summary: action.summary })
+        if (target !== null && entry.id === target && state !== 'succeeded') {
+          return Object.freeze({ ...entry, reviewedBy: null })
+        }
+        return entry
+      })
+      const active = workers.every((entry) => entry.state !== 'running' && entry.state !== 'unknown')
+      /*
+       * Work that produced something is not finished — it is awaiting review.
+       * Only a verification pass, or the Boss explicitly saying no review is
+       * needed, advances the project. This is the difference between "the
+       * worker said it was done" and "someone checked".
+       */
+      const unverified = workers.filter((entry) =>
+        entry.stage === 'work' && entry.state === 'succeeded' && entry.reviewedBy === null)
+      const settled = active && unverified.length === 0
+      const needsReview = active && unverified.length > 0
+      /*
+       * A review that failed sends the item back: the work is outstanding again
+       * and needs someone to look at it, which is `open`, not `review` — there
+       * is nothing to verify, the thing being verified was reported broken.
+       */
+      const reviewFailed = worker!.stage === 'review' && state === 'failed'
       return replace(board, project.id, Object.freeze({
         ...project,
         workers: Object.freeze(workers),
@@ -185,7 +266,15 @@ export function applyProjectAction(board: ProjectBoard, action: ProjectAction): 
          * settling it to `done` there would quietly resurrect a decision the
          * user already saw finished.
          */
-        state: project.state === 'closed' ? 'closed' as const : settled ? 'done' as const : project.state,
+        state: project.state === 'closed'
+          ? 'closed' as const
+          : reviewFailed
+            ? 'open' as const
+          : settled
+            ? 'done' as const
+            : needsReview
+              ? 'review' as const
+              : project.state,
       }), sequence)
     }
     case 'close': {

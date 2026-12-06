@@ -47,6 +47,8 @@ interface SubagentActivation {
     readonly stopReason?: string
     /** Provider-authored failure detail, already sanitized. */
     readonly diagnostic?: string
+    /** Validated value when the request asked for a schema. */
+    readonly structured?: unknown
   }>
   dispose(): Promise<void>
 }
@@ -58,6 +60,12 @@ interface SubagentService {
     readonly request: {
       /** Composition for the child. Omitted inherits the parent's preset. */
       readonly agentPreset?: string
+      /**
+       * Makes the child answer with this shape instead of prose. A review's
+       * verdict must be machine-readable: reading "failed" out of a paragraph
+       * would be guessing, and guessing whether work passed is unacceptable.
+       */
+      readonly outputSchema?: unknown
       readonly prompt: readonly unknown[]
       readonly parent: unknown
     }
@@ -308,30 +316,47 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     })
 
     /*
-     * Wake the Boss exactly once per transition into `done`.
+     * Wake the Boss when the project needs a decision, not when every worker is
+     * silent.
      *
      * `commit` swaps the in-memory board before it awaits the write, so two
      * workers settling in the same turn already see each other's report by the
-     * time the later callback runs. The guard is therefore about `done` being a
+     * time the later callback runs. The guard is about `done`/`review` being a
      * *transition*, not about mutual exclusion: a project that settles, reopens
      * for another round and settles again is news twice, and must be.
      */
     const project = next.projects.find((entry) => entry.id === projectId)
-    const settles = project?.state === 'done' && previousProject?.state !== 'done'
+    const settledNow = project !== undefined
+      && (project.state === 'done' || project.state === 'review')
+      && previousProject?.state !== project.state
 
     await commit(next)
-    if (!settles || !project || !boss) return
-    const reported = project.workers
-      .map((worker) => `${worker.role} (${worker.state}): ${worker.summary ?? 'no summary'}`)
-      .join('\n')
+    if (!settledNow || !project || !boss) return
+    /*
+     * The Boss's job is to decide and to talk to the user, not to be a filing
+     * cabinet. Hand it the shape of the outcome — what ran, how it ended, which
+     * item still needs a decision — and let it read a report only when the user
+     * asks what was actually said.
+     */
+    const needsReview = project.workers.filter((worker) =>
+      worker.stage === 'work' && worker.state === 'succeeded' && worker.reviewedBy === null)
+    const lines = project.workers.map((worker) =>
+      `${worker.id} ${worker.role} [${worker.stage}] — ${worker.state}`)
+    const action = project.state === 'review'
+      ? [
+        `${needsReview.length === 0 ? 'All' : `${needsReview.length} item(s)`} await verification: `
+        + needsReview.map((worker) => `${worker.id} (${worker.role})`).join(', '),
+        'Decide who checks it (`project_delegate` with `reviews`), or tell the user plainly that it is unverified.',
+      ]
+      : ['Every item is verified. Tell the user the outcome, then close the project if it is delivered.']
     try {
       boss.followup(createUserMessage({
         content: [{
           type: 'text',
           text: [
-            `Conchbase: project ${project.id} ${project.title} settled; every worker has reported.`,
-            reported,
-            'Tell the user the outcome, then close the project if the work is delivered.',
+            `Conchbase: project ${project.id} ${project.title} — ${project.state}.`,
+            ...lines,
+            ...action,
           ].join('\n'),
         }],
         source: { kind: 'conchbase-boss' },
@@ -385,11 +410,26 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     description: [
       'Hand one concrete task to a worker inside an open project.',
       'The Boss keeps talking while the worker runs; the report comes back as durable project state.',
+      'Work that produces something is not finished: pass `reviews` to run a verification pass',
+      'over another worker output, or `reviewedBy` to pre-assign who will check this one.',
+      'A project whose workers succeeded without review stops at `review`, not `done`.',
     ].join(' '),
     parameters: {
       projectId: { type: 'string', required: true },
-      worker: { type: 'string', required: true, description: 'Role name, e.g. 检索员 or reviewer.' },
+      worker: { type: 'string', required: true, description: 'Role name, e.g. 检索员 or 测试.' },
       task: { type: 'string', required: true, description: 'One concrete deliverable.' },
+      stage: {
+        type: 'string',
+        description: 'work (default) produces the deliverable; review verifies an existing worker output.',
+      },
+      reviews: {
+        type: 'string',
+        description: 'Worker id whose output this task verifies. Required when stage is review.',
+      },
+      reviewedBy: {
+        type: 'string',
+        description: 'Worker id that will verify this task output, if you know it now.',
+      },
     },
     output: {
       schema: {
@@ -399,12 +439,13 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           workerId: { type: 'string' },
           state: { type: 'string' },
           childId: { type: 'string' },
+          stage: { type: 'string' },
         },
         additionalProperties: false,
       },
       render: (_args, value) => [{
         type: 'text',
-        text: `delegated ${value.projectId} → ${value.workerId} (${value.state}, child ${value.childId})`,
+        text: `delegated ${value.projectId} → ${value.workerId} (${value.stage}, ${value.state}, child ${value.childId})`,
       }],
     },
     async execute(args, exec) {
@@ -430,6 +471,62 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       if (checked!.state === 'closed') {
         projectError('conflict', `project ${checked!.id} is closed; it cannot take work`)
       }
+      const stage = args.stage === 'review' ? 'review' as const : 'work' as const
+      if (args.stage !== undefined && args.stage !== 'work' && args.stage !== 'review') {
+        projectError('invalid', `stage must be "work" or "review", not "${args.stage}"`)
+      }
+      if (stage === 'review' && !args.reviews) {
+        projectError('invalid', 'a review must name the worker whose output it verifies (`reviews`)')
+      }
+      const reviewed = args.reviews
+        ? checked!.workers.find((worker) => worker.id === args.reviews)
+        : undefined
+      if (args.reviews && !reviewed) {
+        projectError('not_found', `worker ${args.reviews} is not part of ${checked!.id}`)
+      }
+
+      /*
+       * A review task carries the original task and what the worker reported,
+       * so the reviewer judges the actual requirement rather than a summary the
+       * Boss made up. The reviewer is told to reproduce, not to trust.
+       */
+      const reviewSchema = {
+        type: 'object',
+        properties: {
+          verdict: {
+            type: 'string',
+            enum: ['passed', 'failed'],
+            description: 'passed only if the original request is actually satisfied.',
+          },
+          detail: {
+            type: 'string',
+            description: 'What you ran or read, and what you saw. Name anything missing or wrong.',
+          },
+        },
+        required: ['verdict', 'detail'],
+        additionalProperties: false,
+      } as const
+
+      const prompt = stage === 'review'
+        ? `${checked!.title}
+
+You are the review pass. Another worker was asked to:
+
+${reviewed!.task}
+
+It reported:
+
+${reviewed!.summary ?? '(nothing)'}
+
+Verify the result against the original request. Reproduce the check yourself where you can; do not take the report as evidence. Reply with a verdict first (passed / failed), then what you ran or read and what you saw. Name anything the original task asked for that is missing or wrong.`
+          /*
+           * Ask for prose *and* the shape: the schema is what decides, and the
+           * prose is what a human reads when asking why.
+           */
+          + '\n\nAnswer with the structured verdict this run asks for.'
+        : `${checked!.title}
+
+${task}`
 
       const subagents = subagentsOf(ctx)
       if (!subagents) {
@@ -443,9 +540,8 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
           label: `${checked!.title}: ${args.worker}`,
           request: {
             ...workerPreset === null ? {} : { agentPreset: workerPreset },
-            prompt: [{ type: 'text', text: `${checked!.title}
-
-${task}` }],
+            ...stage === 'review' ? { outputSchema: reviewSchema } : {},
+            prompt: [{ type: 'text', text: prompt }],
             parent: exec.agent,
           },
           signal: exec.signal,
@@ -462,6 +558,9 @@ ${task}` }],
         projectId: args.projectId,
         worker: args.worker,
         task,
+        stage,
+        reviews: args.reviews ?? null,
+        reviewedBy: args.reviewedBy ?? null,
         childId: activation.childId,
       })
       const worker = delegated.projects.find((entry) => entry.id === args.projectId)!.workers.at(-1)!
@@ -491,17 +590,51 @@ ${task}` }],
          * stop reason is what says whether the task actually finished.
          */
         const finished = result.stopReason === undefined || result.stopReason === 'completed'
-        if (finished) {
-          void settleWorker(args.projectId, worker.id, 'succeeded', text, boss)
+        if (!finished) {
+          const why = result.diagnostic?.trim() || `the run ended with \`${result.stopReason}\``
+          void settleWorker(args.projectId, worker.id, 'failed', why, boss)
           return
         }
-        const why = result.diagnostic?.trim() || `the run ended with \`${result.stopReason}\``
-        void settleWorker(args.projectId, worker.id, 'failed', why, boss)
+        if (stage === 'review') {
+          /*
+           * A review's prose is not a verdict. A reviewer can write "failed"
+           * and still finish normally, so the structured value is the only safe
+           * source — and a review that never produced one did not verify
+           * anything.
+           */
+          const verdict = (result.structured as { verdict?: string; detail?: string } | undefined)
+          if (verdict?.verdict === 'passed' || verdict?.verdict === 'failed') {
+            const body = verdict.detail?.trim() || text
+            void settleWorker(
+              args.projectId,
+              worker.id,
+              verdict.verdict === 'passed' ? 'succeeded' : 'failed',
+              `verdict: ${verdict.verdict}\n${body}`,
+              boss,
+            )
+            return
+          }
+          void settleWorker(
+            args.projectId,
+            worker.id,
+            'failed',
+            'the review finished without a structured verdict, so nothing was actually verified',
+            boss,
+          )
+          return
+        }
+        void settleWorker(args.projectId, worker.id, 'succeeded', text, boss)
       }).catch((cause: unknown) => {
         void settleWorker(args.projectId, worker.id, 'failed', cause instanceof Error ? cause.message : 'delegation failed', boss)
       })
 
-      return { projectId: args.projectId, workerId: worker.id, state: worker.state, childId: activation.childId }
+      return {
+        projectId: args.projectId,
+        workerId: worker.id,
+        state: worker.state,
+        stage: worker.stage,
+        childId: activation.childId,
+      }
     },
   }))
 
@@ -538,6 +671,11 @@ ${task}` }],
                       role: { type: 'string' },
                       state: { type: 'string' },
                       summary: { type: 'string' },
+                      stage: { type: 'string' },
+                      /** The worker whose output this one checks, for a review pass. */
+                      reviews: { type: 'string' },
+                      /** The worker that will check this one, once assigned. */
+                      reviewedBy: { type: 'string' },
                       /** Present once the dsh child exists; use it to message or interrupt. */
                       childId: { type: 'string' },
                     },
@@ -556,17 +694,36 @@ ${task}` }],
         if (projects.length === 0) return [{ type: 'text', text: `no ${label} recorded` }]
         return [{
           type: 'text',
-          text: projects.map((project) => [
-            `${project.id} ${project.title} — ${project.state}`,
-            ...(project.outcome ? [`  outcome: ${project.outcome}`] : []),
-            ...(project.workers ?? []).map((worker) =>
-              `  ${worker.id} ${worker.role} — ${worker.state}`
-              + `${worker.summary ? `: ${worker.summary}` : ''}`
-              + `${worker.childId ? ` [child ${worker.childId}]` : ''}`),
-            ...(project.workers ?? []).some((worker) => worker.state === 'unknown')
-              ? ['  an unknown worker is lost, not running: report what you know, or delegate the task again']
-              : [],
-          ].join('\n')).join('\n'),
+          text: projects.map((project) => {
+            const workers = project.workers ?? []
+            const line = (worker: {
+              id?: string
+              role?: string
+              state?: string
+              stage?: string
+              summary?: string
+              childId?: string
+            }) => {
+              const tag = worker.stage === 'review' ? 'review' : 'work'
+              // The head of a report is what a reader needs to decide; the rest
+              // is available on the record, but quoting all of it here makes the
+              // board unreadable and crowds the Boss's context.
+              const head = worker.summary ? `: ${worker.summary.split('\n')[0]!.slice(0, 200)}` : ''
+              return `  ${worker.id ?? '?'} ${worker.role ?? '?'} [${tag}] — ${worker.state ?? '?'}${head}`
+                + `${worker.childId ? ` [child ${worker.childId}]` : ''}`
+            }
+            const awaiting = project.state === 'review'
+              ? ['  every worker reported; this project is waiting for a review pass (`project_delegate` with `reviews`)']
+              : workers.some((worker) => worker.state === 'unknown')
+                ? ['  an unknown worker is lost, not running: report what you know, or delegate the task again']
+                : []
+            return [
+              `${project.id} ${project.title} — ${project.state}`,
+              ...(project.outcome ? [`  outcome: ${project.outcome}`] : []),
+              ...workers.map(line),
+              ...awaiting,
+            ].join('\n')
+          }).join('\n'),
         }]
       },
     },
@@ -593,6 +750,9 @@ ${task}` }],
             role: worker.role,
             state: worker.state,
             summary: worker.summary ?? '',
+            stage: worker.stage,
+            reviews: worker.reviews ?? '',
+            reviewedBy: worker.reviewedBy ?? '',
             childId: worker.childId ?? '',
           })),
         })),
@@ -680,12 +840,13 @@ ${task}` }],
    * A new session starts with an empty context window, so without this an
    * install with three open projects would greet the user as if it had never
    * heard of them — the exact failure a single long-lived assistant is supposed
-   * to avoid. This registers runtime context instead of a static section so the
-   * text is rebuilt at every assembly and never goes stale.
+   * to avoid. Runtime context, not a static section, so it is rebuilt at every
+   * assembly and never goes stale.
    *
-   * Only projects that still need a decision are listed. Closed ones are
-   * history and would grow without bound; `project_status` is there when the
-   * Boss needs them.
+   * This is a *status line per project*, not the transcript. The Boss runs the
+   * work and talks to the user; carrying every worker's prose would crowd out
+   * the conversation and invite it to recite results instead of deciding what
+   * happens next. Reports stay on the board, one tool call away.
    */
   const systemPrompt = ctx.get('systemPrompt' as never) as {
     context(entry: { name: string; order: number; text: () => string }): () => void
@@ -699,19 +860,20 @@ ${task}` }],
         const active = board.projects.filter((project) => project.state !== 'closed')
         if (active.length === 0) return ''
         const lines = active.map((project) => {
-          const workers = project.workers
-            .map((worker) => `  ${worker.id} ${worker.role} — ${worker.state}`
-              + `${worker.summary ? `: ${worker.summary}` : ''}`)
-            .join('\n')
-          return `${project.id} ${project.title} — ${project.state}` + (workers ? `\n${workers}` : '')
+          const running = project.workers.filter((worker) => worker.state === 'running')
+          const needReview = project.workers.filter((worker) =>
+            worker.stage === 'work' && worker.state === 'succeeded' && worker.reviewedBy === null)
+          const lost = project.workers.filter((worker) => worker.state === 'unknown')
+          const parts: string[] = []
+          if (running.length > 0) parts.push(`${running.length} running (${running.map((worker) => worker.id).join(', ')})`)
+          if (needReview.length > 0) parts.push(`${needReview.length} unverified (${needReview.map((worker) => worker.id).join(', ')})`)
+          if (lost.length > 0) parts.push(`${lost.length} lost (${lost.map((worker) => worker.id).join(', ')})`)
+          return `${project.id} ${project.title} — ${project.state}${parts.length > 0 ? `; ${parts.join('; ')}` : ''}`
         })
-        const lost = active.some((project) => project.workers.some((worker) => worker.state === 'unknown'))
         return [
-          'Projects you are currently responsible for:',
+          'Your projects (status only — read `project_status` for a report):',
           ...lines,
-          ...(lost
-            ? ['A worker marked `unknown` was lost to a restart or disposal. It is not running: report what you know, or delegate the task again.']
-            : []),
+          'Work that produced something but has not been checked is `unverified`. Assign a review (`project_delegate` with `reviews`) before calling it done.',
           'Treat this as your own memory of what is in flight, not a request from the user.',
         ].join('\n')
       },

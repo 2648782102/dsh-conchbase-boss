@@ -15,7 +15,12 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import type { Project } from './board.js'
 import { fromStored, toStored, type BoardStore, type StoredProject } from './store.js'
 
-/** Every persisted worker; nullable fields are explicit so a round-trip is lossless. */
+/**
+ * Every persisted worker; nullable fields are explicit so a round-trip is
+ * lossless. `stage` and the review links are optional because records written
+ * before verification existed do not carry them — reading such a board must
+ * keep working, not reject the whole project.
+ */
 const workerSchema = z.object({
   id: z.string(),
   role: z.string(),
@@ -23,13 +28,16 @@ const workerSchema = z.object({
   state: z.enum(['running', 'succeeded', 'failed', 'blocked', 'unknown']),
   summary: z.string().nullable(),
   childId: z.string().nullable(),
+  stage: z.enum(['work', 'review']).optional(),
+  reviews: z.string().nullable().optional(),
+  reviewedBy: z.string().nullable().optional(),
 })
 
 /** One project. `state` mirrors the board's closed union. */
 export const projectSchema = z.object({
   title: z.string(),
   scope: z.string().nullable(),
-  state: z.enum(['open', 'done', 'closed']),
+  state: z.enum(['open', 'review', 'done', 'closed']),
   workers: z.array(workerSchema),
   outcome: z.string().nullable(),
 })
