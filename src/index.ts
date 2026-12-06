@@ -16,6 +16,7 @@ import { createUserMessage, HarnessError } from '@deepseek-ai/dsh-llm'
 import {
   applyProjectAction,
   createProjectBoard,
+  reconcileWorkers,
   type ProjectBoard,
 } from './board.js'
 import type { BoardStore } from './store.js'
@@ -59,18 +60,22 @@ interface SubagentService {
 /**
  * Reads every persisted project into one board.
  *
- * `sequence` must resume past the highest persisted id, not restart at
- * `projects.length`: ids are `proj_<n>`, so restarting the counter would hand a
- * new project an id that a closed one already used, and `proj_NaN` /
- * duplicate-key failures follow. Parsing the numeric suffix is what keeps ids
- * unique across restarts. A record with no parseable id starts at 0 and is
- * simply not counted.
+ * `sequence` must resume past the highest number *any* id used, not restart at
+ * `projects.length`. Projects and workers share one counter (`proj_<n>` and
+ * `work_<n>`), so counting only projects still collides: `proj_1` that delegated
+ * `work_2` would restart at 1 and hand the next worker `work_2` again. Both
+ * prefixes are parsed; an unparseable id contributes nothing.
  */
 async function loadBoard(store: BoardStore): Promise<ProjectBoard> {
   const projects = await store.load()
   const highest = projects.reduce((max, project) => {
-    const match = /^proj_(\d+)$/.exec(project.id)
-    return match ? Math.max(max, Number(match[1])) : max
+    const projectMatch = /^proj_(\d+)$/.exec(project.id)
+    const projectMax = projectMatch ? Number(projectMatch[1]) : 0
+    const workerMax = project.workers.reduce((workerBest, worker) => {
+      const match = /^work_(\d+)$/.exec(worker.id)
+      return match ? Math.max(workerBest, Number(match[1])) : workerBest
+    }, 0)
+    return Math.max(max, projectMax, workerMax)
   }, 0)
   return Object.freeze({ projects: Object.freeze([...projects]), sequence: highest })
 }
@@ -82,6 +87,20 @@ function readOptionalFacility(ctx: Context): StorageDomainLike | undefined {
 
 function subagentsOf(ctx: Context): SubagentService | undefined {
   return ctx.get('subagents' as never) as SubagentService | undefined
+}
+
+interface AgentLookup {
+  get(id: string): unknown
+}
+
+/**
+ * Live agent lookup, or nothing when the agent registry is not mounted.
+ *
+ * Absence means "cannot tell", so reconciliation only runs with a registry;
+ * a deployment without one keeps whatever the board recorded.
+ */
+function agentsOf(ctx: Context): AgentLookup | undefined {
+  return ctx.get('agents' as never) as AgentLookup | undefined
 }
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -191,6 +210,26 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     : createProjectBoard()
 
   /*
+   * A worker's result arrives through the activation its own process created.
+   * After a restart those activations are gone, so every `running` worker would
+   * stay `running` forever: the project never settles and the board claims work
+   * that nothing is doing. Reconcile once, against the agents that actually
+   * exist now, before any tool can read the board.
+   */
+  const agents = agentsOf(ctx)
+  if (agents && store) {
+    const previous = board
+    board = reconcileWorkers(board, (id) => agents.get(id) !== undefined)
+    if (board !== previous) {
+      // Reconciliation is a real state change: persist it, so the next restart
+      // does not have to rediscover the same lost workers.
+      const changed = board.projects.filter((project) =>
+        previous.projects.find((entry) => entry.id === project.id) !== project)
+      for (const project of changed) await store.save(project)
+    }
+  }
+
+  /*
    * The in-memory board is swapped synchronously, before any write awaits, and
    * writes are serialized on one chain. Both parts matter: a delegation binding
    * its child id and that same child reporting a moment later must not each read
@@ -198,6 +237,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
    * means a read in the same turn sees the transition that was just accepted.
    */
   let writes: Promise<void> = Promise.resolve()
+
   const commit = (next: ProjectBoard): Promise<void> => {
     const previous = board
     board = next
@@ -243,12 +283,21 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
       state,
       summary: boundedSummary(summary),
     })
-    await commit(next)
 
+    /*
+     * Wake the Boss exactly once per transition into `done`.
+     *
+     * `commit` swaps the in-memory board before it awaits the write, so two
+     * workers settling in the same turn already see each other's report by the
+     * time the later callback runs. The guard is therefore about `done` being a
+     * *transition*, not about mutual exclusion: a project that settles, reopens
+     * for another round and settles again is news twice, and must be.
+     */
     const project = next.projects.find((entry) => entry.id === projectId)
-    // Only the report that actually settles the project wakes the Boss. Two
-    // workers finishing together must not queue two identical turns.
-    if (!project || project.state !== 'done' || previousProject?.state === 'done' || !boss) return
+    const settles = project?.state === 'done' && previousProject?.state !== 'done'
+
+    await commit(next)
+    if (!settles || !project || !boss) return
     const reported = project.workers
       .map((worker) => `${worker.role} (${worker.state}): ${worker.summary ?? 'no summary'}`)
       .join('\n')
@@ -349,7 +398,15 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
        */
       const checked = board.projects.find((project) => project.id === args.projectId)
       if (!checked) projectError('not_found', `project ${args.projectId} does not exist`)
-      if (checked!.state !== 'open') projectError('conflict', `project ${checked!.id} is ${checked!.state}; it cannot take work`)
+      /*
+       * Only `closed` is terminal. This must match the board's own rule: an
+       * earlier `state !== 'open'` here refused `done` before the transition
+       * that reopens it could ever run, so a settled project was silently
+       * unable to take a second round even though the state machine allowed it.
+       */
+      if (checked!.state === 'closed') {
+        projectError('conflict', `project ${checked!.id} is closed; it cannot take work`)
+      }
 
       const subagents = subagentsOf(ctx)
       if (!subagents) {
@@ -470,6 +527,9 @@ ${task}` }],
               `  ${worker.id} ${worker.role} — ${worker.state}`
               + `${worker.summary ? `: ${worker.summary}` : ''}`
               + `${worker.childId ? ` [child ${worker.childId}]` : ''}`),
+            ...(project.workers ?? []).some((worker) => worker.state === 'unknown')
+              ? ['  an unknown worker is lost, not running: report what you know, or delegate the task again']
+              : [],
           ].join('\n')).join('\n'),
         }]
       },
@@ -503,7 +563,10 @@ ${task}` }],
 
   ctx.tools.register(defineTool({
     name: 'project_report',
-    description: 'Record what a worker produced, so the Boss can summarize and decide the next step.',
+    description: [
+      'Record what a worker produced, so the Boss can summarize and decide the next step.',
+      'A worker marked `unknown` (its run was lost to a restart) can be reported here when you learn what happened.',
+    ].join(' '),
     parameters: {
       projectId: { type: 'string', required: true },
       workerId: { type: 'string', required: true },

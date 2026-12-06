@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { applyProjectAction, createProjectBoard } from '../src/board.js'
+import { applyProjectAction, createProjectBoard, reconcileWorkers } from '../src/board.js'
 
 const open = (title: string, scope: string | null = null) => ({ type: 'open' as const, title, scope })
 
@@ -57,6 +57,45 @@ test('a settled project counts as open work, not as history', () => {
   assert.notEqual(board.projects[0]!.state, 'closed')
 })
 
+test('a restart marks workers whose activation is gone as unknown, not still running', () => {
+  let board = applyProjectAction(createProjectBoard(), open('survivor'))
+  const projectId = board.projects[0]!.id
+  board = applyProjectAction(board, { type: 'delegate', projectId, worker: 'a', task: 't', childId: 'alive' })
+  board = applyProjectAction(board, { type: 'delegate', projectId, worker: 'b', task: 't', childId: 'gone' })
+
+  const reconciled = reconcileWorkers(board, (id) => id === 'alive')
+  const [kept, lost] = reconciled.projects[0]!.workers
+  assert.equal(kept!.state, 'running', 'a live child is still running')
+  assert.equal(lost!.state, 'unknown', 'a child with no live agent cannot still be running')
+  assert.match(lost!.summary ?? '', /gone/)
+  assert.equal(reconciled.projects[0]!.state, 'open', 'the project still needs a decision')
+})
+
+test('reconciliation leaves a settled board untouched', () => {
+  let board = applyProjectAction(createProjectBoard(), open('already done'))
+  const projectId = board.projects[0]!.id
+  board = applyProjectAction(board, { type: 'delegate', projectId, worker: 'a', task: 't', childId: 'c' })
+  const workerId = board.projects[0]!.workers[0]!.id
+  board = applyProjectAction(board, { type: 'report', projectId, workerId, state: 'succeeded', summary: 'ok' })
+  assert.equal(reconcileWorkers(board, () => false), board, 'nothing changed means the same object')
+})
+
+test('a lost worker can still report what happened, but not twice', () => {
+  let board = applyProjectAction(createProjectBoard(), open('recovered'))
+  const projectId = board.projects[0]!.id
+  board = applyProjectAction(board, { type: 'delegate', projectId, worker: 'a', task: 't', childId: 'gone' })
+  const workerId = board.projects[0]!.workers[0]!.id
+  board = reconcileWorkers(board, () => false)
+
+  board = applyProjectAction(board, { type: 'report', projectId, workerId, state: 'succeeded', summary: 'it finished before the restart' })
+  assert.equal(board.projects[0]!.workers[0]!.state, 'succeeded')
+  assert.equal(board.projects[0]!.state, 'done')
+  assert.throws(
+    () => applyProjectAction(board, { type: 'report', projectId, workerId, state: 'failed', summary: 'again' }),
+    /already reported/,
+  )
+})
+
 test('a worker cannot report twice', () => {
   let board = applyProjectAction(createProjectBoard(), open('y'))
   const projectId = board.projects[0]!.id
@@ -104,10 +143,37 @@ test('a settled project reopens for a second round of work', () => {
   assert.equal(board.projects[0]!.state, 'open', 'delegating reopens a settled project')
   assert.equal(board.projects[0]!.workers.length, 2)
 
+  // A project cannot be closed while its worker runs: that would freeze the
+  // record before the result exists, and the later report would have to
+  // resurrect a decision the user already saw finished.
+  assert.throws(
+    () => applyProjectAction(board, { type: 'close', projectId, outcome: null }),
+    /still has 1 running worker/,
+  )
+  const second = board.projects[0]!.workers[1]!
+  board = applyProjectAction(board, { type: 'report', projectId, workerId: second.id, state: 'succeeded', summary: 'ok' })
+
   // Closed is still terminal.
   board = applyProjectAction(board, { type: 'close', projectId, outcome: null })
   assert.throws(
     () => applyProjectAction(board, { type: 'delegate', projectId, worker: 'c', task: 'too late' }),
     /closed/,
   )
+})
+
+test('a report arriving after the project closed does not resurrect it', () => {
+  let board = applyProjectAction(createProjectBoard(), open('closed while lost'))
+  const projectId = board.projects[0]!.id
+  board = applyProjectAction(board, { type: 'delegate', projectId, worker: 'a', task: 't', childId: 'gone' })
+  const workerId = board.projects[0]!.workers[0]!.id
+  // The restart loses the run; closing is how the Boss moves on.
+  board = reconcileWorkers(board, () => false)
+  board = applyProjectAction(board, { type: 'close', projectId, outcome: 'abandoned' })
+
+  // A late report is still recorded — the fact is worth keeping — but the
+  // project the user was told is finished stays finished.
+  board = applyProjectAction(board, { type: 'report', projectId, workerId, state: 'succeeded', summary: 'it actually worked' })
+  assert.equal(board.projects[0]!.workers[0]!.state, 'succeeded')
+  assert.equal(board.projects[0]!.state, 'closed', 'a closed decision is not reopened by a late report')
+  assert.equal(board.projects[0]!.outcome, 'abandoned')
 })

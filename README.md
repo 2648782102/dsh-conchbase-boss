@@ -190,6 +190,15 @@ Deliberate constraints:
   `done`: the result awaits the Boss's decision. Delegating more work to it
   reopens it, so a multi-round goal stays one decision record. Only `closed` is
   terminal.
+- **A lost run is `unknown`, not `running`.** A worker's result travels through
+  the activation that started it. If the process restarts, nothing will ever
+  settle that worker, so the board marks it `unknown` — visible as lost rather
+  than as work in progress — and the Boss can report it or delegate again. The
+  reconciliation runs once at mount, against the agents that actually exist.
+- **A closed project cannot be closed into a lie.** Closing while a worker runs
+  is refused: the outcome would be written without the result the project is
+  waiting for. A report that arrives after closing is still recorded, but it
+  does not reopen a decision the user was already told was finished.
 
 ## Status
 
@@ -202,6 +211,12 @@ Working: delegation spawns a real dsh child and the board persists through
 | [verify-persistence.ts](verify-persistence.ts) | a project survives a full remount |
 | [verify-delegation.ts](verify-delegation.ts) | spawn → bind → settle from the child result → exactly one waking follow-up |
 | [verify-guard.ts](verify-guard.ts) | `denyTools` denies exact names and prefixes, and leaves reads alone |
+| [verify-restart.ts](verify-restart.ts) | a restart turns a lost running worker into `unknown`, and the id counter does not hand out `work_2` twice |
+
+Both restart behaviours were confirmed against the real runtime as well: a
+worker was left running, the `dsh` process was killed, and after restart the
+record on disk read `unknown`; the Boss then reported it and delegated the same
+task again in the same project.
 
 The preset split itself is verified in dsh rather than here: a new session shows
 `Boss` in the preset selector, the Boss's own tool list has no `write`/`edit`/

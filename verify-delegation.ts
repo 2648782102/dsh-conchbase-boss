@@ -31,12 +31,25 @@ const childText = new Promise<string>((resolve, reject) => {
   failChild = reject
 })
 
+/** Children whose settlement the test releases by hand, keyed by label. */
+const held = new Map<string, (text: string) => void>()
+
 app.provide('subagents' as never, {
   async startActivation(spec: { label: string; request: { prompt: { text: string }[] } }): Promise<Activation> {
     started.push({ label: spec.label, prompt: spec.request.prompt.map((block) => block.text).join('') })
+    // Only the first activation is scripted to settle. Later ones stay pending,
+    // so a test can observe a project that is still open.
+    const isFirst = started.length === 1
+    // A label that starts with the race project's title is held open until the
+    // race test releases it; every other child stays pending forever.
+    const key = spec.label
     return {
-      childId: 'child-1',
-      result: childText.then((text) => ({ output: [{ type: 'text', text }] })),
+      childId: isFirst ? 'child-1' : `child-${started.length}`,
+      result: isFirst
+        ? childText.then((text) => ({ output: [{ type: 'text', text }] }))
+        : new Promise((resolve) => { held.set(key, resolve) }).then((text) => ({
+          output: [{ type: 'text', text: text as string }],
+        })),
       dispose: async () => {},
     }
   },
@@ -107,6 +120,84 @@ const withHistory = await tools.get('project_status').execute({ includeClosed: t
   projects: { id: string; state: string }[]
 }
 assert.ok(withHistory.projects.length > active.projects.length, 'includeClosed returns the history')
+
+/*
+ * A second round through the real tool surface, not just the board.
+ *
+ * The board has always allowed delegating to a `done` project; an extra
+ * `state !== 'open'` check in the tool refused it first, so the capability
+ * existed only in tests. Going through `project_delegate` is the only way to
+ * catch a rule that is stated twice and disagrees once.
+ */
+const settledProject = active.projects[0]!.id
+const second = await tools.get('project_delegate').execute(
+  { projectId: settledProject, worker: 'second round', task: 'follow-up' },
+  { signal: new AbortController().signal, agent: boss },
+) as { workerId: string; state: string }
+assert.equal(second.state, 'running')
+const reopened = await tools.get('project_status').execute({ projectId: settledProject }, exec()) as {
+  projects: { state: string; workers: { id: string }[] }[]
+}
+assert.equal(reopened.projects[0]!.state, 'open', 'delegating reopens a settled project through the tool')
+
+// Closing while that second worker runs must be refused: the outcome would be
+// written without the very result the project is waiting for.
+const premature = await tools.get('project_close').execute({ projectId: settledProject }, exec())
+  .then(() => null, (error: unknown) => error) as Error | null
+assert.ok(premature, 'closing a project with a running worker is refused')
+assert.match(premature!.message, /running worker/)
+
+/*
+ * One wake per round, not per worker and not per project lifetime.
+ *
+ * Two workers settling together is still one round: the Boss must hear once,
+ * with both reports. A second delegation opens a new round, and its settlement
+ * must wake the Boss again — suppressing that would leave the user never told.
+ */
+const race = await openProject('race proof')
+const raceBoss = { followup: (message: { content: { text: string }[] }) => { raceWakes.push(message) } }
+const raceWakes: unknown[] = []
+for (const role of ['first', 'second']) {
+  await tools.get('project_delegate').execute(
+    { projectId: race.id, worker: role, task: 'work' },
+    { signal: new AbortController().signal, agent: raceBoss },
+  )
+}
+const raceKeys = [...held.keys()].filter((key) => key.startsWith('race proof:'))
+assert.equal(raceKeys.length, 2, 'both race workers are held open')
+/*
+ * Release both inside one synchronous turn. `Promise.all` would serialize the
+ * continuations behind each awaited write and hide the race; starting both and
+ * yielding once keeps both settlement callbacks inside the same read of the
+ * board, which is exactly what produced two turns in the real run.
+ */
+for (const key of raceKeys) held.get(key)!('done')
+await new Promise((resolve) => setTimeout(resolve, 120))
+
+const raced = await tools.get('project_status').execute({ projectId: race.id }, exec()) as {
+  projects: { state: string; workers: { state: string }[] }[]
+}
+assert.equal(raced.projects[0]!.state, 'done')
+assert.equal(raceWakes.length, 1, `two workers in one round wake the Boss once, not ${raceWakes.length} times`)
+assert.match(JSON.stringify(raceWakes[0]), /first/, 'the wake carries the first report')
+assert.match(JSON.stringify(raceWakes[0]), /second/, 'the wake carries the second report too')
+
+/*
+ * A second round is a new event, not a duplicate: delegating again must let the
+ * next settlement wake the Boss, or the user would never hear about round two.
+ */
+const beforeSecondRound = new Set(held.keys())
+await tools.get('project_delegate').execute(
+  { projectId: race.id, worker: 'third', task: 'another round' },
+  { signal: new AbortController().signal, agent: raceBoss },
+)
+const thirdKey = [...held.keys()].find((key) => !beforeSecondRound.has(key))
+assert.ok(thirdKey, 'the third worker was started')
+held.get(thirdKey!)!('third done')
+await new Promise((resolve) => setTimeout(resolve, 120))
+assert.equal(raceWakes.length, 2, 'a second round wakes the Boss again')
+const secondWake = JSON.stringify(raceWakes[1])
+assert.match(secondWake, /third/, 'the second wake reports the new round')
 
 await (app as unknown as { fiber: { dispose(): Promise<void> } }).fiber.dispose()
 console.log('PASS: delegate → bind → settle from the child result → one follow-up wakes the Boss')

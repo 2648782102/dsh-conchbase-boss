@@ -105,3 +105,27 @@ test('the domain adapter reads a table whose keys() is a one-shot iterator', asy
   assert.equal(loaded.length, 1)
   assert.equal(loaded[0]!.title, 'kept')
 })
+
+test('a restart does not reuse a worker id', async () => {
+  // `work_<n>` shares the board counter with `proj_<n>`. Restoring only the
+  // project maximum would hand the next worker an id that a prior one used.
+  const store = memoryStore()
+  let board = applyProjectAction(createProjectBoard(), { type: 'open', title: 'one', scope: null })
+  const projectId = board.projects[0]!.id
+  board = applyProjectAction(board, { type: 'delegate', projectId, worker: 'first', task: 't' })
+  const workerId = board.projects[0]!.workers[0]!.id
+  assert.equal(workerId, 'work_2')
+  for (const project of board.projects) await store.save(project)
+
+  const loaded = await store.load()
+  const highest = loaded.reduce((max, project) => Math.max(
+    max,
+    Number(/^proj_(\d+)$/.exec(project.id)?.[1] ?? 0),
+    ...project.workers.map((worker) => Number(/^work_(\d+)$/.exec(worker.id)?.[1] ?? 0)),
+  ), 0)
+  const restored = Object.freeze({ projects: Object.freeze(loaded), sequence: highest })
+  const next = applyProjectAction(restored, { type: 'delegate', projectId, worker: 'second', task: 't' })
+  const second = next.projects[0]!.workers[1]!
+  assert.notEqual(second.id, workerId, 'a restart must not reuse work_2')
+  assert.equal(second.id, 'work_3')
+})

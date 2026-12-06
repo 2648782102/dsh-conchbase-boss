@@ -20,7 +20,7 @@ const workerSchema = z.object({
   id: z.string(),
   role: z.string(),
   task: z.string(),
-  state: z.enum(['running', 'succeeded', 'failed', 'blocked']),
+  state: z.enum(['running', 'succeeded', 'failed', 'blocked', 'unknown']),
   summary: z.string().nullable(),
   childId: z.string().nullable(),
 })

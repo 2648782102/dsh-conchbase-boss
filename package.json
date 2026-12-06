@@ -19,6 +19,7 @@
     "verify:persistence": "node --import tsx verify-persistence.ts",
     "verify:delegation": "node --import tsx verify-delegation.ts",
     "verify:guard": "node --import tsx verify-guard.ts",
+    "verify:restart": "node --import tsx verify-restart.ts",
     "check": "tsc -p tsconfig.json && tsc -p tsconfig.build.json"
   },
   "engines": {

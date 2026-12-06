@@ -12,7 +12,13 @@
  */
 
 export type ProjectState = 'open' | 'done' | 'closed'
-export type WorkerState = 'running' | 'succeeded' | 'failed' | 'blocked'
+/**
+ * `unknown` is what a `running` worker becomes when the run that would have
+ * reported it is gone: the process restarted, or the child was disposed
+ * without settling. The board refuses to keep claiming work in progress that
+ * nothing is actually doing, and the Boss can see it needs a decision.
+ */
+export type WorkerState = 'running' | 'succeeded' | 'failed' | 'blocked' | 'unknown'
 
 export interface Worker {
   readonly id: string
@@ -51,6 +57,42 @@ export type ProjectAction =
   | { readonly type: 'report'; readonly projectId: string; readonly workerId: string; readonly state: string; readonly summary: string }
   | { readonly type: 'bind'; readonly projectId: string; readonly workerId: string; readonly childId: string }
   | { readonly type: 'close'; readonly projectId: string; readonly outcome: string | null }
+
+/**
+ * Reconcile every `running` worker against the children that actually exist.
+ *
+ * A worker's result arrives through the activation created in this process. If
+ * that process is gone, nothing will ever settle the worker, so leaving it
+ * `running` is a permanent lie: the project stays open, the board says work is
+ * in flight, and no future turn can change it. Marking it `unknown` keeps the
+ * record true and gives the Boss something to act on.
+ *
+ * Pure: the caller supplies a lookup of the child ids that are alive now.
+ */
+export function reconcileWorkers(
+  board: ProjectBoard,
+  isLive: (childId: string) => boolean,
+): ProjectBoard {
+  let changed = false
+  const projects = board.projects.map((project) => {
+    let projectChanged = false
+    const workers = project.workers.map((worker) => {
+      if (worker.state !== 'running') return worker
+      // A worker that never got a child id never started; it is also lost.
+      if (worker.childId !== null && isLive(worker.childId)) return worker
+      projectChanged = true
+      return Object.freeze({
+        ...worker,
+        state: 'unknown' as const,
+        summary: 'the run that would have reported this worker is gone (process restart or disposal)',
+      })
+    })
+    if (!projectChanged) return project
+    changed = true
+    return Object.freeze({ ...project, workers: Object.freeze(workers) })
+  })
+  return changed ? Object.freeze({ ...board, projects: Object.freeze(projects) }) : board
+}
 
 export function createProjectBoard(): ProjectBoard {
   return Object.freeze({ projects: Object.freeze([]), sequence: 0 })
@@ -119,23 +161,46 @@ export function applyProjectAction(board: ProjectBoard, action: ProjectAction): 
       const project = find(action.projectId)
       const worker = project.workers.find((entry) => entry.id === action.workerId)
       if (!worker) fail(`worker ${action.workerId} is not part of ${project.id}`)
-      if (worker!.state !== 'running') fail(`worker ${worker!.id} already reported`)
+      /*
+       * `unknown` is reportable: it is a running worker whose result was lost,
+       * so a late or recovered report is the only way to learn what happened.
+       * Anything already settled still rejects a second report.
+       */
+      if (worker!.state !== 'running' && worker!.state !== 'unknown') {
+        fail(`worker ${worker!.id} already reported`)
+      }
       const state = action.state === 'succeeded' || action.state === 'failed' || action.state === 'blocked'
         ? action.state
         : fail(`unknown worker state ${action.state}`)
       const workers = project.workers.map((entry) => entry.id === worker!.id
         ? Object.freeze({ ...entry, state, summary: action.summary })
         : entry)
-      const settled = workers.every((entry) => entry.state !== 'running')
+      const settled = workers.every((entry) => entry.state !== 'running' && entry.state !== 'unknown')
       return replace(board, project.id, Object.freeze({
         ...project,
         workers: Object.freeze(workers),
-        state: settled ? 'done' as const : project.state,
+        /*
+         * A closed project stays closed. `unknown` workers are reportable, so a
+         * late report can arrive after the Boss closed the project to move on;
+         * settling it to `done` there would quietly resurrect a decision the
+         * user already saw finished.
+         */
+        state: project.state === 'closed' ? 'closed' as const : settled ? 'done' as const : project.state,
       }), sequence)
     }
     case 'close': {
       const project = find(action.projectId)
       if (project.state === 'closed') fail(`project ${project.id} is already closed`)
+      /*
+       * Closing while a worker runs would freeze the record mid-flight: the
+       * worker's later report has nowhere to go, and the outcome would have to
+       * be written without its result. `unknown` is deliberately allowed —
+       * that worker is already lost, and closing is how the Boss moves on.
+       */
+      const live = project.workers.filter((worker) => worker.state === 'running')
+      if (live.length > 0) {
+        fail(`project ${project.id} still has ${live.length} running worker(s); wait for them or interrupt them first`)
+      }
       return replace(board, project.id, Object.freeze({
         ...project,
         state: 'closed' as const,
