@@ -93,6 +93,30 @@ liveChildren = []
 
 const second = await mount(true)
 const secondCall = call(second)
+
+/*
+ * A project opened *after* mount must be reconciled too.
+ *
+ * The first mount only proves the startup path. The board is shared by every
+ * session and outlives any one of them, so a project created later can outlive
+ * the process that started its worker while nothing remounts. In a real run
+ * `project_status` kept reporting a lost worker as `running` for exactly this
+ * reason; the read itself has to check.
+ */
+const late = await secondCall('project_open', { title: 'opened after mount' }) as { id: string }
+const lateWorker = await secondCall('project_delegate', {
+  projectId: late.id, worker: 'late', task: 'outlive the process',
+}) as { workerId: string }
+liveChildren = []
+const corrected = await secondCall('project_status', { projectId: late.id }) as {
+  projects: { workers: { id: string; state: string }[] }[]
+}
+assert.equal(
+  corrected.projects[0]!.workers.find((worker) => worker.id === lateWorker.workerId)!.state,
+  'unknown',
+  'status reconciles a worker that died after mount',
+)
+
 const after = await secondCall('project_status', { projectId: opened.id }) as {
   projects: { state: string; workers: { id: string; state: string; summary: string }[] }[]
 }
@@ -111,7 +135,13 @@ const afterFailure = await secondCall('project_status', { projectId: opened.id }
 }
 const workers = afterFailure.projects[0]!.workers
 const ids = workers.map((worker) => worker.id)
-assert.deepEqual(ids, ['work_2', 'work_3'], `a restart must advance the counter; saw ${ids.join(',')}`)
+// The counter never reuses an id. `work_2` is the lost run; the retry must be
+// strictly higher, whatever else was opened in between.
+assert.equal(ids[0], 'work_2', 'the lost run keeps its record')
+assert.ok(
+  Number(ids[1]!.slice('work_'.length)) > Number(ids[0]!.slice('work_'.length)),
+  `a restart must advance the counter, not reuse an id; saw ${ids.join(',')}`,
+)
 assert.equal(workers[0]!.state, 'unknown', 'the lost run keeps its record')
 assert.equal(workers[1]!.state, 'running', 'the retry is the live one')
 

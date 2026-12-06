@@ -195,6 +195,10 @@ Deliberate constraints:
   settle that worker, so the board marks it `unknown` — visible as lost rather
   than as work in progress — and the Boss can report it or delegate again. The
   reconciliation runs once at mount, against the agents that actually exist.
+  It also runs before every `project_status`, because the board is shared by
+  every session and outlives any one of them: a project opened after mount can
+  outlive the process that started its worker, and a read must not quote a
+  `running` that nothing is doing.
 - **Success means `stopReason: completed`, not "it returned output".** dsh
   resolves an interrupted, refused, or token-capped child normally, with the
   text it had produced so far — often a preamble like "I'll run it". Reading
@@ -204,6 +208,11 @@ Deliberate constraints:
   is refused: the outcome would be written without the result the project is
   waiting for. A report that arrives after closing is still recorded, but it
   does not reopen a decision the user was already told was finished.
+- **The Boss knows what it is responsible for without being asked.** The open
+  board is registered as runtime prompt context, not a static section, so it is
+  rebuilt at every assembly. A new session sees the projects and workers that
+  are still open — verified by asking a fresh session what is in flight, with
+  no tool call — while closed history stays out of the prompt.
 
 ## Status
 
@@ -217,6 +226,7 @@ Working: delegation spawns a real dsh child and the board persists through
 | [verify-delegation.ts](verify-delegation.ts) | spawn → bind → settle from the child result → exactly one waking follow-up |
 | [verify-guard.ts](verify-guard.ts) | `denyTools` denies exact names and prefixes, and leaves reads alone |
 | [verify-restart.ts](verify-restart.ts) | a restart turns a lost running worker into `unknown`, and the id counter does not hand out `work_2` twice |
+| [verify-context.ts](verify-context.ts) | open projects reach the model through prompt context; closed ones drop out |
 
 Both restart behaviours were confirmed against the real runtime as well: a
 worker was left running, the `dsh` process was killed, and after restart the

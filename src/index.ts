@@ -226,17 +226,31 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
    * exist now, before any tool can read the board.
    */
   const agents = agentsOf(ctx)
-  if (agents && store) {
+
+  /**
+   * Mark workers whose run is gone as `unknown`, and persist that.
+   *
+   * Called at mount *and* before every board read. Mount alone is not enough:
+   * this plugin's board is shared by every session in the deployment and
+   * outlives any one of them, so a project opened after startup would never be
+   * reconciled. Reading liveness is a map lookup per running worker, which is
+   * far cheaper than being told work is in progress when nobody is doing it.
+   *
+   * @returns whether anything changed.
+   */
+  const reconcile = async (): Promise<boolean> => {
+    if (!agents) return false
     const previous = board
     board = reconcileWorkers(board, (id) => agents.get(id) !== undefined)
-    if (board !== previous) {
-      // Reconciliation is a real state change: persist it, so the next restart
-      // does not have to rediscover the same lost workers.
-      const changed = board.projects.filter((project) =>
-        previous.projects.find((entry) => entry.id === project.id) !== project)
-      for (const project of changed) await store.save(project)
-    }
+    if (board === previous) return false
+    // A real state change: persist it, so the next restart need not rediscover
+    // the same lost workers, and a later turn reads what this turn decided.
+    const changed = board.projects.filter((project) =>
+      previous.projects.find((entry) => entry.id === project.id) !== project)
+    if (store) for (const project of changed) await store.save(project)
+    return true
   }
+  await reconcile()
 
   /*
    * The in-memory board is swapped synchronously, before any write awaits, and
@@ -557,6 +571,9 @@ ${task}` }],
       },
     },
     async execute(args) {
+      // The board is the authority on what is in flight, so it is checked
+      // against reality before it is quoted back.
+      await reconcile()
       const wanted = args.projectId?.trim()
       // Closed projects are history. Returning them by default makes every
       // status call grow with the install's age, which eventually crowds the
@@ -656,4 +673,48 @@ ${task}` }],
       return { projectId: args.projectId, state: next.projects.find((entry) => entry.id === args.projectId)!.state }
     },
   }))
+
+  /*
+   * The board is durable; the Boss's memory of it is not.
+   *
+   * A new session starts with an empty context window, so without this an
+   * install with three open projects would greet the user as if it had never
+   * heard of them — the exact failure a single long-lived assistant is supposed
+   * to avoid. This registers runtime context instead of a static section so the
+   * text is rebuilt at every assembly and never goes stale.
+   *
+   * Only projects that still need a decision are listed. Closed ones are
+   * history and would grow without bound; `project_status` is there when the
+   * Boss needs them.
+   */
+  const systemPrompt = ctx.get('systemPrompt' as never) as {
+    context(entry: { name: string; order: number; text: () => string }): () => void
+  } | undefined
+  if (systemPrompt) {
+    ctx.effect(() => systemPrompt.context({
+      name: 'conchbase:board',
+      // After the working directory and sandbox facts, before harness source.
+      order: 150,
+      text: () => {
+        const active = board.projects.filter((project) => project.state !== 'closed')
+        if (active.length === 0) return ''
+        const lines = active.map((project) => {
+          const workers = project.workers
+            .map((worker) => `  ${worker.id} ${worker.role} — ${worker.state}`
+              + `${worker.summary ? `: ${worker.summary}` : ''}`)
+            .join('\n')
+          return `${project.id} ${project.title} — ${project.state}` + (workers ? `\n${workers}` : '')
+        })
+        const lost = active.some((project) => project.workers.some((worker) => worker.state === 'unknown'))
+        return [
+          'Projects you are currently responsible for:',
+          ...lines,
+          ...(lost
+            ? ['A worker marked `unknown` was lost to a restart or disposal. It is not running: report what you know, or delegate the task again.']
+            : []),
+          'Treat this as your own memory of what is in flight, not a request from the user.',
+        ].join('\n')
+      },
+    }))
+  }
 }
