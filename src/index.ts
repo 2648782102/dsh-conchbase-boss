@@ -46,6 +46,8 @@ interface SubagentService {
     readonly provider: string
     readonly label: string
     readonly request: {
+      /** Composition for the child. Omitted inherits the parent's preset. */
+      readonly agentPreset?: string
       readonly prompt: readonly unknown[]
       readonly parent: unknown
     }
@@ -91,6 +93,27 @@ declare module '@deepseek-ai/dsh-llm' {
 export interface Config {
   /** Display name of the Boss project board in tool output. Default `project`. */
   boardLabel?: string
+  /**
+   * Preset a delegated worker is composed from. Default `worker`.
+   *
+   * Set to `null` to let children inherit the Boss's own composition — which
+   * also hands them the project tools, so a worker could open projects and
+   * delegate in turn. That is only correct for a deployment with no worker
+   * preset to select.
+   */
+  workerPreset?: string | null
+  /**
+   * Global tool names this composition removes.
+   *
+   * A Boss decides and delegates; it must not be able to change the world
+   * itself. Naming the mutations explicitly is what keeps that true, because
+   * the alternative — allowing every global tool — silently grants whatever a
+   * mounted server happens to expose, today and after an upgrade.
+   *
+   * The restriction is scoped to this preset, so a worker preset in the same
+   * deployment still has the tools the Boss lacks.
+   */
+  denyTools?: string[]
 }
 
 /**
@@ -121,6 +144,30 @@ function projectError(code: string, message: string): never {
 
 export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const label = config.boardLabel ?? 'project'
+  /*
+   * `workerPreset` decides whether a child is a *worker* or another Boss.
+   * Selecting a preset makes the child's composition independent of its parent:
+   * separate persona, separate tools. Inheriting would hand each worker the
+   * project tools, so a worker could open projects and delegate in turn — a
+   * recursion with no bound and no clear owner of the decision record.
+   */
+  const workerPreset = config.workerPreset === undefined ? 'worker' : config.workerPreset
+
+  /*
+   * `denyTools` is enforced by a guard, not by `restrict`. A restriction names
+   * tools that must already exist and rejects the whole list if one does not,
+   * so a deployment whose MCP servers are still connecting would fail to mount
+   * the Boss. A guard matches at call time, tolerates `*` prefixes, and denies
+   * anything that appears later — including a mutation an upgraded server adds.
+   */
+  const denied = (config.denyTools ?? []).filter((name) => name.length > 0)
+  if (denied.length > 0) {
+    const matches = (name: string): boolean => denied.some((pattern) =>
+      pattern.endsWith('*') ? name.startsWith(pattern.slice(0, -1)) : name === pattern)
+    ctx.tools.guard((execution) => matches(execution.name)
+      ? `"${execution.name}" is not available to the Boss: decisions stay here, changes belong to a worker`
+      : undefined)
+  }
   /*
    * Storage resolution, in order: an explicit store (tests, embedded hosts), the
    * host's storage-domain facility, then memory. The third case is honest about
@@ -314,9 +361,13 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
         activation = await subagents.startActivation({
           provider: 'spawn',
           label: `${checked!.title}: ${args.worker}`,
-          request: { prompt: [{ type: 'text', text: `${checked!.title}
+          request: {
+            ...workerPreset === null ? {} : { agentPreset: workerPreset },
+            prompt: [{ type: 'text', text: `${checked!.title}
 
-${task}` }], parent: exec.agent },
+${task}` }],
+            parent: exec.agent,
+          },
           signal: exec.signal,
           // The Boss already reports progress to the user; a per-child parent
           // notice would duplicate it, so the caller collects the result instead.

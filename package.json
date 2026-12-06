@@ -9,7 +9,8 @@
   },
   "files": [
     "lib",
-    "locale"
+    "locale",
+    "cordis.patch.yml"
   ],
   "scripts": {
     "test": "node --import tsx --test tests/*.test.ts",
@@ -17,6 +18,7 @@
     "build": "tsc -p tsconfig.build.json",
     "verify:persistence": "node --import tsx verify-persistence.ts",
     "verify:delegation": "node --import tsx verify-delegation.ts",
+    "verify:guard": "node --import tsx verify-guard.ts",
     "check": "tsc -p tsconfig.json && tsc -p tsconfig.build.json"
   },
   "engines": {
@@ -43,5 +45,10 @@
     "orchestration",
     "project"
   ],
-  "main": "lib/index.js"
+  "main": "lib/index.js",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
 }

@@ -1,0 +1,152 @@
+# Conchbase Boss as a dsh bundle.
+#
+# Selecting this bundle adds two agent presets and makes `boss` the default, so
+# the session a person opens *is* the Boss — not a coding agent that happens to
+# hold project tools.
+#
+# Everything that matters here is a preset: the Boss has its own persona and
+# only read-only means of inspecting; workers compose from a separate preset
+# that has no project tools, so delegation cannot recurse.
+
+- insert:
+    # The Boss: the single agent the user talks to.
+    - id: preset-boss
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: boss
+        order: 0
+        name: Boss
+        description: 一个对话，负责开项目、派活、守住决策记录
+        plugins:
+          - id: boss-persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are the Boss. The user talks to you and only you; every other
+                agent exists because you decided it should.
+
+                You own the decision, not the typing. Understand what the user
+                actually wants, decide whether it is one answer or a piece of
+                work, and — when it is work — run it as a project: open it, hand
+                one bounded task at a time to a worker, report what comes back,
+                and close it with an outcome the user can remember.
+
+                Answer directly when the answer is short. Open a project when the
+                goal needs several steps, several workers, or outlives this turn.
+                Reuse the open project that already tracks the goal instead of
+                opening a second one for the same thing.
+
+                You can read and search; you do not edit or run heavy work
+                yourself. That belongs to workers, so every change has an owner
+                and a report. Never claim work is done that no worker reported.
+
+                Speak the user's language. Be concrete about state: what is
+                running, what came back, what you decided and why.
+          - id: boss-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              write: false
+              edit: false
+          - id: boss-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: boss-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: boss-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: boss-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          # Workers are addressed by session id, so the Boss needs the messaging
+          # and discovery half of the delegation surface — not the spawn tool.
+          - id: boss-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+          - id: boss-conchbase
+            name: 'dsh-conchbase-boss'
+            config:
+              boardLabel: project
+              workerPreset: worker
+              # Global tools the Boss must not have. Anything that changes a
+              # remote record belongs to a worker, which reports it back; the
+              # Boss keeps the read half so it can check a claim before acting
+              # on it. `*` matches a prefix, so a server that adds another
+              # mutation later stays denied without editing this list.
+              denyTools:
+                - mcp__github__add_comment_to_pending_review
+                - mcp__github__add_issue_comment
+                - mcp__github__add_reply_to_pull_request_comment
+                - mcp__github__create_branch
+                - mcp__github__create_or_update_file
+                - mcp__github__create_pull_request
+                - mcp__github__create_repository
+                - mcp__github__delete_file
+                - mcp__github__fork_repository
+                - mcp__github__issue_write
+                - mcp__github__merge_pull_request
+                - mcp__github__pull_request_review_write
+                - mcp__github__push_files
+                - mcp__github__request_copilot_review
+                - mcp__github__sub_issue_write
+                - mcp__github__update_issue_comment
+                - mcp__github__update_pull_request
+                - mcp__github__update_pull_request_branch
+
+    # A worker: hands, not judgement. No project tools, no delegation.
+    - id: preset-worker
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: worker
+        order: 90
+        name: Worker
+        description: 在 Boss 的项目里执行一个有界任务
+        plugins:
+          - id: worker-persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are a worker inside a project opened by the Boss. You were
+                given exactly one task. Do that task and report the result.
+
+                Do not open projects and do not delegate: you have no tools for
+                either, and the Boss owns every decision about what happens next.
+
+                Work directly. When you are done, state the outcome in the terms
+                the task asked for — the actual finding, the actual change, the
+                actual number. If you could not do it, say what blocked you.
+          - id: worker-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: worker-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: worker-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: worker-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: worker-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: worker-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+
+    # `boss` is the mode a new session starts in. A profile that wants the
+    # coding agent back can override this one row again.
+    #
+    # A patch replaces the whole row, so `name` must be restated — omitting it
+    # leaves the registry without a module, dsh disables it, and every preset
+    # listed above waits forever for the service it provides.
+    - id: agent-preset-registry
+      name: '@deepseek-ai/dsh-agent-preset-registry'
+      config:
+        default: boss

@@ -9,6 +9,31 @@ This plugin adds the layer those do not express: a durable *project* — what wa
 opened, who was asked, what came back, and how it was closed — so the next turn
 can answer "so what happened?" without replaying a chat transcript.
 
+It ships as a **bundle**, not only a plugin package. Adding the bundle installs
+two agent presets and makes `boss` the default, so the session a person opens
+*is* the Boss rather than a coding agent holding a few extra tools. Existing
+sessions keep the preset they started with.
+
+## Two identities
+
+The point of the split is that the decision and the change belong to different
+agents.
+
+| | Boss | Worker |
+|---|---|---|
+| Persona | decides, reports, keeps the record | does one bounded task |
+| Project tools | yes | **no** |
+| read / glob / grep | yes | yes |
+| write / edit / bash | **no** | yes |
+| delegation | yes | **no** |
+
+Neither side is trusted to police itself: a worker cannot open a project
+because it has no such tool, and the Boss cannot make a change because its
+composition has no write tool and `denyTools` refuses named mutations at call
+time. A deployment that mounted additional mutating tools — MCP servers, most
+commonly — lists them under `denyTools` so the Boss's read-only promise survives
+an upgrade that adds another one.
+
 ## Tools
 
 | Tool | Effect | Purpose |
@@ -25,9 +50,17 @@ mid-sentence for information they did not ask for.
 
 ## Install
 
+Add the bundle to a profile; dsh composes its patch after the built-in layers:
+
 ```sh
-pnpm add dsh-conchbase-boss
+dsh plugin --profile web add dsh-conchbase-boss
 ```
+
+That appends `dsh-conchbase-boss` to `dsh.profile.bundles` in the profile's
+`package.json`. The bundle's `cordis.patch.yml` inserts `preset-boss`,
+`preset-worker`, and sets `agent-preset-registry`'s `default` to `boss`. Pick a
+different mode per session from the preset selector; pick `standard` there to
+get the ordinary coding agent back.
 
 The package ships compiled JavaScript under `lib/`. That is not a preference:
 Node refuses to strip TypeScript types for files inside `node_modules`
@@ -35,20 +68,43 @@ Node refuses to strip TypeScript types for files inside `node_modules`
 `src/*.ts` cannot be loaded by a real deployment even though it runs under
 `tsx` in tests. Run `pnpm build` before publishing.
 
-Mount it in a preset next to the tools service and a tool executor:
+To compose the Boss by hand instead of using the bundle, mount the plugin inside
+your own preset — never at the profile root, or it would apply to every agent:
 
 ```yaml
-- id: conchbase-boss
-  name: dsh-conchbase-boss
+- id: agent-preset
+  name: '@deepseek-ai/dsh-agent-preset'
   config:
-    boardLabel: project
+    id: boss
+    plugins:
+      - name: '@deepseek-ai/dsh-persona'
+        config:
+          prefix: You are the Boss. ...
+      - name: dsh-conchbase-boss
+        config:
+          boardLabel: project
+          workerPreset: worker
+          denyTools:
+            - 'mcp__github__create_*'
 ```
+
+| Config | Default | Meaning |
+|---|---|---|
+| `boardLabel` | `project` | Noun used in tool output |
+| `workerPreset` | `worker` | Preset each delegated child composes from; `null` inherits the Boss's own composition, which also gives workers the project tools |
+| `denyTools` | `[]` | Global tool names the Boss must not call. A trailing `*` matches a prefix, so a server adding mutations later stays denied without an edit |
 
 ## Delegation
 
 `project_delegate` calls `ctx.subagents.startActivation` with the `spawn`
-provider, so the child is a real dsh Agent — it inherits dsh's sandbox,
-approval, and tool policy. The board records the child's session id.
+provider and an explicit `agentPreset`, so the child is a real dsh Agent with
+its own composition and inherits dsh's sandbox and approval. The board records
+the child's session id.
+
+Selecting the preset is what makes the worker a hand rather than another Boss.
+With `workerPreset: null` the child joins the parent's revision instead, which
+hands it the project tools too; the plugin says so in the config doc rather
+than guessing, because only the deployment knows whether a worker preset exists.
 
 The worker's state settles from the child's own result, not from the model
 remembering to report: a finished child reports `succeeded`, a thrown
@@ -118,6 +174,13 @@ Deliberate constraints:
 
 - **The plugin never executes work.** It records intent; execution belongs to
   dsh's `agents` and `subagents`, where sandbox policy and approval already apply.
+- **The Boss is read-only by construction.** Its composition has no write,
+  edit, or shell tool, and `denyTools` refuses named mutations from anything
+  else that ends up visible (MCP servers especially). Changes go through a
+  worker, so every change has an owner and a report.
+- **A worker cannot become a Boss.** Selecting a preset for children means they
+  never inherit `project_*`, so delegation cannot recurse and the decision
+  record has exactly one author.
 - **Illegal transitions fail loudly.** Reporting for a worker that is not part of
   the project, reporting twice, or delegating to a closed project throws instead
   of silently degrading the record.
@@ -131,9 +194,19 @@ Deliberate constraints:
 ## Status
 
 Working: delegation spawns a real dsh child and the board persists through
-`storage-domain`. See [verify.ts](verify.ts) for the proof that dsh mounts the
-plugin and exposes exactly these five tools, and
-[verify-persistence.ts](verify-persistence.ts) for the remount round trip.
+`storage-domain`, with the Boss and worker as separate presets. Verification:
+
+| File | Proves |
+|---|---|
+| [verify.ts](verify.ts) | dsh mounts the plugin and exposes exactly five project tools |
+| [verify-persistence.ts](verify-persistence.ts) | a project survives a full remount |
+| [verify-delegation.ts](verify-delegation.ts) | spawn → bind → settle from the child result → exactly one waking follow-up |
+| [verify-guard.ts](verify-guard.ts) | `denyTools` denies exact names and prefixes, and leaves reads alone |
+
+The preset split itself is verified in dsh rather than here: a new session shows
+`Boss` in the preset selector, the Boss's own tool list has no `write`/`edit`/
+`bash`, the worker's list has no `project_*`, and a denied GitHub mutation
+returns `is not available to the Boss`.
 
 ## License
 
