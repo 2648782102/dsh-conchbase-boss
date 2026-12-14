@@ -150,6 +150,13 @@ export interface Config {
    * deployment still has the tools the Boss lacks.
    */
   denyTools?: string[]
+  /**
+   * Maximum number of open projects injected into the prompt. Default 10.
+   *
+   * This is a status line, not a transcript, but a line per open project still
+   * grows without bound on a busy install. The rest stay one tool call away.
+   */
+  maxProjectsInContext?: number
 }
 
 /**
@@ -180,6 +187,7 @@ function projectError(code: string, message: string): never {
 
 export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const label = config.boardLabel ?? 'project'
+  const maxProjectsInContext = config.maxProjectsInContext ?? 10
   /*
    * `workerPreset` decides whether a child is a *worker* or another Boss.
    * Selecting a preset makes the child's composition independent of its parent:
@@ -763,8 +771,9 @@ ${task}`
   ctx.tools.register(defineTool({
     name: 'project_report',
     description: [
-      'Record what a worker produced, so the Boss can summarize and decide the next step.',
-      'A worker marked `unknown` (its run was lost to a restart) can be reported here when you learn what happened.',
+      'Repair an incorrect worker record, not part of the normal completion flow.',
+      'Normal results settle automatically when their activation finishes; use this only to correct a `failed` or `unknown` record when you learn what really happened.',
+      'For a verification pass, use `project_delegate` with `stage: "review"` instead.',
     ].join(' '),
     parameters: {
       projectId: { type: 'string', required: true },
@@ -859,7 +868,8 @@ ${task}`
       text: () => {
         const active = board.projects.filter((project) => project.state !== 'closed')
         if (active.length === 0) return ''
-        const lines = active.map((project) => {
+        const shown = active.slice(0, maxProjectsInContext)
+        const lines = shown.map((project) => {
           const running = project.workers.filter((worker) => worker.state === 'running')
           const needReview = project.workers.filter((worker) =>
             worker.stage === 'work' && worker.state === 'succeeded' && worker.reviewedBy === null)
@@ -873,6 +883,9 @@ ${task}`
         return [
           'Your projects (status only — read `project_status` for a report):',
           ...lines,
+          ...(active.length > shown.length
+            ? [`...and ${active.length - shown.length} more; use \`project_status\` for the full board.`]
+            : []),
           'Work that produced something but has not been checked is `unverified`. Assign a review (`project_delegate` with `reviews`) before calling it done.',
           'Treat this as your own memory of what is in flight, not a request from the user.',
         ].join('\n')

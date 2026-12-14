@@ -62,13 +62,13 @@ an upgrade that adds another one.
 |---|---|---|
 | `project_open` | state | Open a project; refuses a duplicate open goal |
 | `project_delegate` | state + spawn | Start a real dsh subagent for one concrete task |
-| `project_report` | state | Record a worker's outcome; settles the project when the last worker reports |
+| `project_report` | repair | Correct a `failed`/`unknown` record; not part of the normal completion flow |
 | `project_status` | read | Read the board: projects, each worker, and each worker's report |
 | `project_close` | state | Close a project with a one-line outcome |
 
-`project_report` injects a notice into the Boss conversation exactly once, when
-every worker has settled — not per worker, so the user is not interrupted
-mid-sentence for information they did not ask for.
+Normal results settle automatically from the subagent's own result. Use
+`project_report` only to repair a wrong record — for example a lost worker that
+later reported, or a `failed` verdict you need to correct deliberately.
 
 ## Install
 
@@ -114,6 +114,7 @@ your own preset — never at the profile root, or it would apply to every agent:
 |---|---|---|
 | `boardLabel` | `project` | Noun used in tool output |
 | `workerPreset` | `worker` | Preset each delegated child composes from; `null` inherits the Boss's own composition, which also gives workers the project tools |
+| `maxProjectsInContext` | `10` | Maximum open projects injected into the model's context; excess stays one `project_status` call away |
 | `denyTools` | `[]` | Global tool names the Boss must not call. A trailing `*` matches a prefix, so a server adding mutations later stays denied without an edit |
 
 ## Delegation
@@ -133,12 +134,10 @@ remembering to report: a finished child reports `succeeded`, a thrown
 activation reports `failed`. That is why a Boss turn never has to wait for work
 to finish, and why "did it actually run?" is answerable later.
 
-When that result arrives while the Boss is idle, the plugin sends the Boss a
-`followup` carrying the worker's report. This is the part that makes background
-work actually land in the conversation: `delivery: 'caller'` means dsh sends no
-completion notice, and an `inject` would sit in the inbox until the user spoke
-next. Only the report that settles the project wakes the Boss, so two workers
-finishing together do not queue two identical turns.
+When that result arrives while the Boss is idle, the plugin wakes the Boss with
+a short status line: which project changed, what awaits verification, and what
+is stuck. The Boss reads a report only when the user asks for it. That keeps
+the conversation focused on decisions rather than reciting other agents' prose.
 
 `project_status` returns each worker's state, its report, and its dsh child id,
 so the Boss can message or interrupt a child that is still running. By default

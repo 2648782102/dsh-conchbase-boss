@@ -15,12 +15,12 @@
   "scripts": {
     "test": "node --import tsx --test tests/*.test.ts",
     "verify": "node --import tsx verify.ts",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node node_modules/typescript/bin/tsc -p tsconfig.build.json",
     "verify:persistence": "node --import tsx verify-persistence.ts",
     "verify:delegation": "node --import tsx verify-delegation.ts",
     "verify:guard": "node --import tsx verify-guard.ts",
     "verify:restart": "node --import tsx verify-restart.ts",
-    "check": "tsc -p tsconfig.json && tsc -p tsconfig.build.json",
+    "check": "node node_modules/typescript/bin/tsc -p tsconfig.json && node node_modules/typescript/bin/tsc -p tsconfig.build.json",
     "verify:context": "node --import tsx verify-context.ts"
   },
   "engines": {

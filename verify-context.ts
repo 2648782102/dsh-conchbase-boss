@@ -48,5 +48,26 @@ assert.doesNotMatch(text, /summary/i, 'the prompt does not quote worker reports'
 await tools.get('project_close').execute({ projectId: opened.id, outcome: 'done' }, exec)
 assert.equal(await read(), '', 'closed projects are history, not a growing prompt')
 
+// The status line is bounded. A long-lived install with many open projects must
+// not consume the whole context window; the rest stay one tool call away.
+const cappedApp = new Context()
+await cappedApp.plugin(SystemPrompt as never, {} as never)
+await cappedApp.plugin(Tools as never, {} as never)
+await cappedApp.plugin(Executor as never, {} as never)
+await cappedApp.plugin(Boss as never, { maxProjectsInContext: 2 } as never)
+const cappedTools = (cappedApp as unknown as {
+  tools: { get(name: string): { execute(args: unknown, exec: unknown): Promise<unknown> } }
+}).tools
+for (let index = 0; index < 5; index += 1) {
+  await cappedTools.get('project_open').execute({ title: `bounded ${index}` }, exec)
+}
+const cappedText = await (cappedApp as unknown as {
+  systemPrompt: { assemble(): Promise<{ contexts: { name: string; text: string }[] }> }
+}).systemPrompt.assemble().then((assembly) =>
+  assembly.contexts.find((entry) => entry.name === 'conchbase:board')?.text ?? '')
+assert.equal((cappedText.match(/bounded /g) ?? []).length, 2, 'prompt context shows only the configured maximum')
+assert.match(cappedText, /3 more/, 'the remaining projects are accounted for')
+await (cappedApp as unknown as { fiber: { dispose(): Promise<void> } }).fiber.dispose()
+
 await (app as unknown as { fiber: { dispose(): Promise<void> } }).fiber.dispose()
-console.log('PASS: open projects reach the model through prompt context, and closed ones drop out')
+console.log('PASS: prompt context is bounded; closed projects drop out')
